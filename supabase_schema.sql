@@ -1,4 +1,4 @@
--- TEAMNOTE v2: multi-workspace schema
+-- TEAMNOTE v2.1: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -65,7 +65,7 @@ create policy "workspace_update_admins" on public.workspaces for update to authe
 drop policy if exists "members_select_memberships" on public.workspace_members;
 create policy "members_select_memberships" on public.workspace_members for select to authenticated using (public.is_workspace_member(workspace_id));
 drop policy if exists "admins_insert_members" on public.workspace_members;
-create policy "admins_insert_members" on public.workspace_members for insert to authenticated with check (public.workspace_role(workspace_id) in ('owner','admin'));
+create policy "admins_insert_members" on public.workspace_members for insert to authenticated with check (public.workspace_role(workspace_id) in ('owner','admin') and role <> 'owner');
 drop policy if exists "admins_delete_members" on public.workspace_members;
 create policy "admins_delete_members" on public.workspace_members for delete to authenticated using (public.workspace_role(workspace_id) in ('owner','admin') and role <> 'owner');
 
@@ -87,5 +87,29 @@ drop policy if exists "members_delete_own_notes" on public.notes;
 create policy "members_delete_own_notes" on public.notes for delete to authenticated using (
   owner_id=auth.uid() or public.workspace_role(workspace_id) in ('owner','admin')
 );
+
+-- 1) 문서 수정 시 보호 규칙
+--    - 작성자(owner_id)와 워크스페이스(workspace_id)는 바꿀 수 없음
+--    - 공유 설정(is_shared)은 작성자 또는 워크스페이스 owner/admin만 변경 가능
+create or replace function public.guard_note_update()
+returns trigger language plpgsql security definer set search_path=public
+as $$ begin
+  if new.owner_id is distinct from old.owner_id then
+    raise exception '문서 작성자는 변경할 수 없습니다.';
+  end if;
+  if new.workspace_id is distinct from old.workspace_id then
+    raise exception '문서의 워크스페이스는 변경할 수 없습니다.';
+  end if;
+  if new.is_shared is distinct from old.is_shared
+     and auth.uid() is not null
+     and old.owner_id <> auth.uid()
+     and coalesce(public.workspace_role(old.workspace_id),'') not in ('owner','admin') then
+    raise exception '공유 설정은 작성자나 관리자만 바꿀 수 있습니다.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists notes_guard_update on public.notes;
+create trigger notes_guard_update before update on public.notes
+  for each row execute function public.guard_note_update();
 
 -- 초대 기능은 다음 버전에서 초대 토큰/만료/수락 절차를 별도로 추가하세요.
