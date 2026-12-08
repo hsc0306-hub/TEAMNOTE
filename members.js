@@ -1,0 +1,134 @@
+// TEAMNOTE 구성원 관리와 초대 링크
+// 흐름: 관리자가 초대 링크 생성 → 링크를 받은 사람이 열고 로그인/가입 → 자동으로 워크스페이스 참여
+const INVITE_KEY = 'teamnote_pending_invite';
+const ROLE_LABEL = { owner: '소유자', admin: '관리자', member: '편집자', viewer: '보기 전용' };
+const ROLE_HINT = { admin: '구성원 초대·관리 가능', member: '문서 작성·편집', viewer: '읽기만 가능' };
+const INVITE_STATUS = { expired: '초대 링크가 만료되었습니다. 초대한 사람에게 새 링크를 요청하세요.', used_up: '이미 사용된 초대 링크입니다.', not_found: '초대 링크를 찾을 수 없습니다. 취소되었을 수 있습니다.' };
+let lastInviteLink = '';
+
+// 주소의 ?invite=… 를 보관(로그인·가입·카카오 이동을 거쳐도 유지)하고 주소창에서는 지움
+function captureInviteFromUrl() {
+  const p = new URLSearchParams(location.search), t = p.get('invite');
+  if (!t) return;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) localStorage.setItem(INVITE_KEY, t.toLowerCase());
+  p.delete('invite');
+  const q = p.toString();
+  history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash);
+}
+const pendingInvite = () => localStorage.getItem(INVITE_KEY);
+
+async function showInviteBanner() {
+  const t = pendingInvite(), el = $('inviteBanner');
+  if (!t || !sb || !el) return;
+  const { data, error } = await sb.rpc('get_invite_info', { invite_token: t });
+  const r = data && data[0];
+  el.style.display = 'block';
+  if (error || !r) { el.textContent = '초대 정보를 확인하지 못했습니다. 로그인 후 다시 시도됩니다.'; return; }
+  if (r.status !== 'ok') { el.classList.add('warn'); el.textContent = INVITE_STATUS[r.status] || '사용할 수 없는 초대입니다.'; localStorage.removeItem(INVITE_KEY); return; }
+  el.innerHTML = `<b>${esc(r.workspace_name)}</b> 워크스페이스에 <b>${esc(ROLE_LABEL[r.role] || r.role)}</b>(으)로 초대받았습니다.<br>로그인하거나 가입하면 바로 참여됩니다.`;
+}
+
+// 로그인된 상태에서 보관된 초대를 수락. 참여한 워크스페이스 id를 돌려줌
+async function acceptPendingInvite() {
+  const t = pendingInvite();
+  if (!t || !sb) return null;
+  localStorage.removeItem(INVITE_KEY);
+  const { data, error } = await sb.rpc('accept_invite', { invite_token: t });
+  if (error) { toast('초대 참여 실패: ' + error.message); return null; }
+  return data;
+}
+
+function inviteLink(token) { return location.origin + location.pathname + '?invite=' + token; }
+function fmtDate(v) { return new Date(v).toLocaleString('ko-KR', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+
+async function openMembers() {
+  if (!sb) return toast('구성원·초대는 Supabase에 연결된 클라우드 모드에서 쓸 수 있습니다.');
+  const ws = workspaces.find(w => w.id === activeWs), my = ws?.role, manage = my === 'owner' || my === 'admin';
+  openModal('<h3>구성원</h3><p>불러오는 중...</p>');
+  const [mem, inv] = await Promise.all([
+    sb.rpc('workspace_member_list', { target_workspace: activeWs }),
+    manage ? sb.from('workspace_invites').select('*').eq('workspace_id', activeWs).order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
+  ]);
+  if (mem.error) {
+    openModal(`<h3>구성원</h3><p>구성원 정보를 불러오지 못했습니다: ${esc(mem.error.message)}</p><p>Supabase SQL Editor에서 <b>supabase_update.sql</b>을 실행했는지 확인해 주세요.</p><div class="modal-actions"><button class="secondary" id="mClose">닫기</button></div>`);
+    $('mClose').onclick = closeModal; return;
+  }
+  const members = mem.data || [], invites = (inv.data || []);
+  const assignable = my === 'owner' ? ['admin', 'member', 'viewer'] : ['member', 'viewer'];
+  const canManage = m => manage && m.user_id !== user.id && m.role !== 'owner' && (my === 'owner' || m.role !== 'admin');
+  const rows = members.map(m => {
+    const me = m.user_id === user.id;
+    const role = canManage(m)
+      ? `<select class="role-select" data-role="${esc(m.user_id)}" aria-label="${esc(m.display_name)} 역할">${assignable.map(r => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE_LABEL[r]}</option>`).join('')}</select>`
+      : `<span class="role-tag">${esc(ROLE_LABEL[m.role] || m.role)}</span>`;
+    const act = canManage(m) ? `<button class="ghost danger" data-remove="${esc(m.user_id)}" data-name="${esc(m.display_name)}">내보내기</button>`
+      : (me && m.role !== 'owner' ? `<button class="ghost danger" id="leaveWs">나가기</button>` : '');
+    return `<div class="member-row"><div class="member-who"><b>${esc(m.display_name)}${me ? ' (나)' : ''}</b><small>${esc(m.email || '이메일 없음')}</small></div>${role}${act}</div>`;
+  }).join('');
+  const now = Date.now();
+  const invRows = invites.map(i => {
+    const dead = new Date(i.expires_at) < now || (i.max_uses && i.uses >= i.max_uses);
+    return `<div class="member-row ${dead ? 'dead' : ''}"><div class="member-who"><b>${esc(ROLE_LABEL[i.role])} · ${esc(i.email || '링크를 받은 누구나')}</b><small>${dead ? '사용 불가' : '만료 ' + fmtDate(i.expires_at)} · 사용 ${i.uses}${i.max_uses ? '/' + i.max_uses : ''}회</small></div>${dead ? '' : `<button class="secondary" data-copy="${esc(i.token)}">링크 복사</button>`}<button class="ghost danger" data-revoke="${esc(i.id)}">${dead ? '삭제' : '취소'}</button></div>`;
+  }).join('');
+  const inviteForm = manage ? `
+    <h4>초대 링크 만들기</h4>
+    <div class="invite-form">
+      <label>역할<select id="invRole">${assignable.map(r => `<option value="${r}" ${r === 'member' ? 'selected' : ''}>${ROLE_LABEL[r]} — ${ROLE_HINT[r]}</option>`).join('')}</select></label>
+      <label>이메일 제한 (선택)<input id="invEmail" type="email" placeholder="비우면 링크를 받은 누구나 참여"></label>
+      <label>유효 기간<select id="invDays"><option value="1">1일</option><option value="7" selected>7일</option><option value="30">30일</option></select></label>
+      <label class="check"><input type="checkbox" id="invOnce" checked> 한 번만 사용</label>
+    </div>
+    <div class="modal-actions" style="margin-top:4px"><button id="invCreate">초대 링크 만들기</button></div>
+    <div id="invResult" class="invite-result" style="display:${lastInviteLink ? 'block' : 'none'}"><input id="invLink" readonly value="${esc(lastInviteLink)}" aria-label="초대 링크"><div class="modal-actions" style="margin-top:6px"><button class="secondary" id="invShare">공유</button><button id="invCopy">복사</button></div></div>
+    ${invites.length ? `<h4>만든 초대 (${invites.length})</h4>${invRows}` : ''}` : '<p class="muted">초대와 역할 변경은 소유자·관리자만 할 수 있습니다.</p>';
+  openModal(`<h3>${esc(ws?.name || '워크스페이스')} 구성원 ${members.length}명</h3>${rows}${inviteForm}<div class="modal-actions"><button class="secondary" id="mClose">닫기</button></div>`);
+  $('modal').classList.add('wide');
+  $('mClose').onclick = () => { lastInviteLink = ''; closeModal(); };
+  document.querySelectorAll('[data-role]').forEach(s => s.onchange = async () => {
+    const { error } = await sb.rpc('set_member_role', { target_workspace: activeWs, target_user: s.dataset.role, new_role: s.value });
+    toast(error ? '역할 변경 실패: ' + error.message : '역할을 바꿨습니다.'); openMembers();
+  });
+  document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => {
+    if (!confirm(`${b.dataset.name} 님을 이 워크스페이스에서 내보낼까요? 이 공간의 문서를 더 이상 볼 수 없게 됩니다.`)) return;
+    const { data, error } = await sb.from('workspace_members').delete().eq('workspace_id', activeWs).eq('user_id', b.dataset.remove).select();
+    toast(error ? error.message : (data && data.length ? '내보냈습니다.' : '권한이 없어 내보내지 못했습니다.')); openMembers();
+  });
+  if ($('leaveWs')) $('leaveWs').onclick = async () => {
+    if (!confirm('이 워크스페이스에서 나갈까요? 다시 들어오려면 새 초대가 필요합니다.')) return;
+    await flushSave();
+    const { data, error } = await sb.from('workspace_members').delete().eq('workspace_id', activeWs).eq('user_id', user.id).select();
+    if (error || !data?.length) return toast(error ? error.message : '나가지 못했습니다.');
+    localStorage.removeItem(ACTIVE_KEY); location.reload();
+  };
+  document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copyText(inviteLink(b.dataset.copy)));
+  document.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => {
+    const { error } = await sb.from('workspace_invites').delete().eq('id', b.dataset.revoke);
+    toast(error ? error.message : '초대를 취소했습니다. 이 링크로는 더 이상 참여할 수 없습니다.'); openMembers();
+  });
+  if (!manage) return;
+  $('invCreate').onclick = async () => {
+    const email = $('invEmail').value.trim().toLowerCase();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return toast('이메일 형식을 확인해 주세요.');
+    $('invCreate').disabled = true;
+    const { data, error } = await sb.from('workspace_invites').insert({
+      workspace_id: activeWs, role: $('invRole').value, email: email || null,
+      expires_at: new Date(Date.now() + +$('invDays').value * 864e5).toISOString(),
+      max_uses: $('invOnce').checked ? 1 : null,
+    }).select().single();
+    if (error) { $('invCreate').disabled = false; return toast('초대 링크를 만들지 못했습니다: ' + error.message); }
+    lastInviteLink = inviteLink(data.token);
+    await openMembers();
+    copyText(lastInviteLink);
+  };
+  if ($('invCopy')) $('invCopy').onclick = () => copyText($('invLink').value);
+  if ($('invShare')) {
+    if (!navigator.share) $('invShare').style.display = 'none';
+    $('invShare').onclick = () => navigator.share({ title: 'TEAMNOTE 초대', text: `${ws?.name || ''} 워크스페이스에 초대합니다.`, url: $('invLink').value }).catch(() => {});
+  }
+}
+
+function copyText(t) {
+  const done = () => toast('초대 링크를 복사했습니다. 카카오톡·메일 등으로 보내세요.');
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(t).then(done).catch(fallback); else fallback();
+  function fallback() { const i = $('invLink'); if (i) { i.value = t; i.select(); } toast('링크를 선택했습니다. 길게 눌러(Ctrl+C) 복사하세요.'); }
+}

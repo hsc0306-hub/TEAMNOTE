@@ -1,0 +1,164 @@
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.3 누적)
+-- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
+-- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
+
+-- 1) 문서 수정 시 보호 규칙
+--    - 작성자(owner_id)와 워크스페이스(workspace_id)는 바꿀 수 없음
+--    - 공유 설정(is_shared)은 작성자 또는 워크스페이스 owner/admin만 변경 가능
+create or replace function public.guard_note_update()
+returns trigger language plpgsql security definer set search_path=public
+as $$ begin
+  if new.owner_id is distinct from old.owner_id then
+    raise exception '문서 작성자는 변경할 수 없습니다.';
+  end if;
+  if new.workspace_id is distinct from old.workspace_id then
+    raise exception '문서의 워크스페이스는 변경할 수 없습니다.';
+  end if;
+  if new.is_shared is distinct from old.is_shared
+     and auth.uid() is not null
+     and old.owner_id <> auth.uid()
+     and coalesce(public.workspace_role(old.workspace_id),'') not in ('owner','admin') then
+    raise exception '공유 설정은 작성자나 관리자만 바꿀 수 있습니다.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists notes_guard_update on public.notes;
+create trigger notes_guard_update before update on public.notes
+  for each row execute function public.guard_note_update();
+
+-- 2) 관리자가 구성원을 추가할 때 'owner' 역할은 줄 수 없음
+drop policy if exists "admins_insert_members" on public.workspace_members;
+create policy "admins_insert_members" on public.workspace_members for insert to authenticated
+  with check (public.workspace_role(workspace_id) in ('owner','admin') and role <> 'owner');
+
+-- 3) 즐겨찾기를 계정별로 저장 (v2.2)
+create table if not exists public.note_stars (
+  note_id uuid not null references public.notes(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key(note_id,user_id)
+);
+create index if not exists note_stars_user_idx on public.note_stars(user_id);
+alter table public.note_stars enable row level security;
+drop policy if exists "stars_select_own" on public.note_stars;
+create policy "stars_select_own" on public.note_stars for select to authenticated using (user_id=auth.uid());
+-- 내가 볼 수 있는 문서에만 별표 가능 (notes 테이블의 읽기 권한이 그대로 적용됨)
+drop policy if exists "stars_insert_own" on public.note_stars;
+create policy "stars_insert_own" on public.note_stars for insert to authenticated
+  with check (user_id=auth.uid() and exists(select 1 from public.notes n where n.id=note_id));
+drop policy if exists "stars_delete_own" on public.note_stars;
+create policy "stars_delete_own" on public.note_stars for delete to authenticated using (user_id=auth.uid());
+
+-- 기존 즐겨찾기(문서 단위 is_starred)는 문서 작성자의 즐겨찾기로 옮김. notes.is_starred 컬럼은 더 이상 쓰지 않음
+insert into public.note_stars(note_id,user_id)
+  select id, owner_id from public.notes where is_starred = true
+  on conflict do nothing;
+update public.notes set is_starred = false where is_starred = true;
+
+-- 4) 초대 링크와 구성원 관리 (v2.3)
+--    역할: owner(소유자) > admin(관리자) > member(편집자) > viewer(보기 전용)
+--    - 관리자 지정·변경은 소유자만, 관리자는 편집자·보기 전용만 초대·변경·내보내기 가능
+--    - 소유자가 아닌 구성원은 스스로 워크스페이스에서 나갈 수 있음
+drop policy if exists "admins_insert_members" on public.workspace_members;
+create policy "admins_insert_members" on public.workspace_members for insert to authenticated
+  with check (role <> 'owner' and (public.workspace_role(workspace_id) = 'owner'
+    or (public.workspace_role(workspace_id) = 'admin' and role in ('member','viewer'))));
+drop policy if exists "admins_delete_members" on public.workspace_members;
+create policy "admins_delete_members" on public.workspace_members for delete to authenticated
+  using (role <> 'owner' and (user_id = auth.uid()
+    or public.workspace_role(workspace_id) = 'owner'
+    or (public.workspace_role(workspace_id) = 'admin' and role in ('member','viewer'))));
+
+create table if not exists public.workspace_invites (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  token uuid not null unique default gen_random_uuid(),
+  role text not null default 'member' check (role in ('admin','member','viewer')),
+  email text check (email is null or email = lower(email)),
+  max_uses int check (max_uses is null or max_uses > 0),
+  uses int not null default 0,
+  expires_at timestamptz not null default now() + interval '7 days',
+  created_by uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+create index if not exists invites_ws_idx on public.workspace_invites(workspace_id);
+alter table public.workspace_invites enable row level security;
+drop policy if exists "invites_select_admins" on public.workspace_invites;
+create policy "invites_select_admins" on public.workspace_invites for select to authenticated
+  using (public.workspace_role(workspace_id) in ('owner','admin'));
+drop policy if exists "invites_insert_admins" on public.workspace_invites;
+create policy "invites_insert_admins" on public.workspace_invites for insert to authenticated
+  with check (created_by = auth.uid() and uses = 0 and (public.workspace_role(workspace_id) = 'owner'
+    or (public.workspace_role(workspace_id) = 'admin' and role in ('member','viewer'))));
+drop policy if exists "invites_delete_admins" on public.workspace_invites;
+create policy "invites_delete_admins" on public.workspace_invites for delete to authenticated
+  using (public.workspace_role(workspace_id) in ('owner','admin'));
+
+-- 초대 링크를 연 사람에게 보여줄 정보 (로그인 전에도 조회 가능, 워크스페이스 이름과 역할만 공개)
+create or replace function public.get_invite_info(invite_token uuid)
+returns table(workspace_name text, role text, status text)
+language plpgsql stable security definer set search_path=public
+as $$ declare inv public.workspace_invites%rowtype; begin
+  select * into inv from public.workspace_invites i where i.token = invite_token;
+  if not found then return query select null::text, null::text, 'not_found'::text; return; end if;
+  return query select w.name, inv.role,
+    case when inv.expires_at < now() then 'expired'
+         when inv.max_uses is not null and inv.uses >= inv.max_uses then 'used_up'
+         else 'ok' end
+    from public.workspaces w where w.id = inv.workspace_id;
+end $$;
+
+-- 로그인한 사용자가 초대를 수락해 구성원이 됨
+create or replace function public.accept_invite(invite_token uuid)
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare inv public.workspace_invites%rowtype; my_email text; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  select * into inv from public.workspace_invites i where i.token = invite_token for update;
+  if not found then raise exception '초대 링크를 찾을 수 없습니다. 취소되었을 수 있습니다.'; end if;
+  if exists (select 1 from public.workspace_members m where m.workspace_id = inv.workspace_id and m.user_id = auth.uid()) then
+    return inv.workspace_id;
+  end if;
+  if inv.expires_at < now() then raise exception '초대 링크가 만료되었습니다.'; end if;
+  if inv.max_uses is not null and inv.uses >= inv.max_uses then raise exception '이미 사용된 초대 링크입니다.'; end if;
+  if inv.email is not null then
+    select lower(u.email) into my_email from auth.users u where u.id = auth.uid();
+    if my_email is distinct from inv.email then raise exception '다른 이메일 계정 전용 초대입니다. 초대받은 이메일로 로그인해 주세요.'; end if;
+  end if;
+  insert into public.workspace_members(workspace_id, user_id, role) values (inv.workspace_id, auth.uid(), inv.role);
+  update public.workspace_invites set uses = uses + 1 where id = inv.id;
+  return inv.workspace_id;
+end $$;
+
+-- 구성원 목록 (이름·이메일 포함, 같은 워크스페이스 구성원만 조회 가능)
+create or replace function public.workspace_member_list(target_workspace uuid)
+returns table(user_id uuid, role text, joined_at timestamptz, email text, display_name text)
+language sql stable security definer set search_path=public
+as $$ select m.user_id, m.role, m.joined_at, u.email::text,
+    coalesce(nullif(u.raw_user_meta_data->>'full_name',''), nullif(u.raw_user_meta_data->>'name',''),
+             nullif(u.raw_user_meta_data->>'nickname',''), nullif(split_part(u.email,'@',1),''), '사용자')
+  from public.workspace_members m join auth.users u on u.id = m.user_id
+  where m.workspace_id = target_workspace and public.is_workspace_member(target_workspace)
+  order by case m.role when 'owner' then 0 when 'admin' then 1 when 'member' then 2 else 3 end, m.joined_at $$;
+
+-- 구성원 역할 변경
+create or replace function public.set_member_role(target_workspace uuid, target_user uuid, new_role text)
+returns void language plpgsql security definer set search_path=public
+as $$ declare my_role text := coalesce(public.workspace_role(target_workspace), ''); cur text; begin
+  if new_role not in ('admin','member','viewer') then raise exception '잘못된 역할입니다.'; end if;
+  if my_role not in ('owner','admin') then raise exception '역할을 바꿀 권한이 없습니다.'; end if;
+  if target_user = auth.uid() then raise exception '내 역할은 바꿀 수 없습니다.'; end if;
+  select m.role into cur from public.workspace_members m where m.workspace_id = target_workspace and m.user_id = target_user;
+  if cur is null then raise exception '구성원을 찾을 수 없습니다.'; end if;
+  if cur = 'owner' then raise exception '소유자의 역할은 바꿀 수 없습니다.'; end if;
+  if my_role = 'admin' and (cur = 'admin' or new_role = 'admin') then raise exception '관리자 지정·변경은 소유자만 할 수 있습니다.'; end if;
+  update public.workspace_members set role = new_role where workspace_id = target_workspace and user_id = target_user;
+end $$;
+
+revoke all on function public.get_invite_info(uuid) from public;
+revoke all on function public.accept_invite(uuid) from public;
+revoke all on function public.workspace_member_list(uuid) from public;
+revoke all on function public.set_member_role(uuid, uuid, text) from public;
+grant execute on function public.get_invite_info(uuid) to anon, authenticated;
+grant execute on function public.accept_invite(uuid) to authenticated;
+grant execute on function public.workspace_member_list(uuid) to authenticated;
+grant execute on function public.set_member_role(uuid, uuid, text) to authenticated;
