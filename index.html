@@ -26,7 +26,29 @@ function renderList(){let arr=notes.filter(n=>n.workspace_id===activeWs),q=$('se
 function blank(){$('editorWrap').innerHTML='<div class="empty"><div><div class="big">🗂️</div><strong>문서가 없습니다</strong><p>이 워크스페이스에 첫 문서를 만들어보세요.</p><button id="emptyNew">새 문서 만들기</button></div></div>';$('emptyNew').onclick=createNote}
 function selectNote(id){selected=id;let n=notes.find(x=>x.id===id);if(!n)return;$('editorWrap').innerHTML=`<input class="title-input" id="noteTitle" placeholder="제목 없음" value="${esc(n.title)}"><div class="meta-row"><span>📁 <select id="noteFolder" style="border:0;background:transparent;color:#718096"><option ${n.folder==='업무'?'selected':''}>업무</option><option ${n.folder==='프로젝트'?'selected':''}>프로젝트</option><option ${n.folder==='회의록'?'selected':''}>회의록</option><option ${n.folder==='개인'?'selected':''}>개인</option></select></span><span>수정 ${date(n.updated_at)}</span><span>${esc(workspaces.find(w=>w.id===activeWs)?.name||'')}</span></div><textarea class="body-input" id="noteBody" placeholder="내용을 작성하세요">${esc(n.body)}</textarea>`;$('starBtn').textContent=n.is_starred?'★ 즐겨찾기':'☆ 즐겨찾기';$('saveStatus').textContent='저장됨';$('noteTitle').oninput=queueSave;$('noteBody').oninput=queueSave;$('noteFolder').onchange=queueSave;renderList()}
 function queueSave(){$('saveStatus').textContent='저장 중...';clearTimeout(timer);timer=setTimeout(saveCurrent,500)}async function saveCurrent(){let n=notes.find(x=>x.id===selected);if(!n)return;n.title=$('noteTitle').value;n.body=$('noteBody').value;n.folder=$('noteFolder').value;n.updated_at=new Date().toISOString();if(sb){const {error}=await sb.from('notes').update({title:n.title,body:n.body,folder:n.folder,updated_at:n.updated_at}).eq('id',n.id);if(error){$('saveStatus').textContent='저장 오류';toast(error.message);return}}else saveLocal();$('saveStatus').textContent='저장 완료';renderList()}
-async function createNote(){let n={id:sb?crypto.randomUUID():'n'+Date.now(),workspace_id:activeWs,title:'새 문서',body:'',folder:view.startsWith('folder:')?view.slice(7):'업무',is_starred:false,is_shared:true,updated_at:new Date().toISOString()};if(sb){const {data,error}=await sb.from('notes').insert({workspace_id:activeWs,owner_id:user.id,title:n.title,body:n.body,folder:n.folder,is_shared:true}).select().single();if(error){toast(error.message);return}n=data}else notes.unshift(n);if(!sb)saveLocal();selectNote(n.id);$('noteTitle').focus();renderList()}
+async function createNote(){
+ const btn=$('newNote');if(btn)btn.disabled=true;
+ try{
+  let n={id:sb?crypto.randomUUID():'n'+Date.now(),workspace_id:activeWs,title:'새 문서',body:'',folder:view.startsWith('folder:')?view.slice(7):'업무',is_starred:false,is_shared:true,updated_at:new Date().toISOString()};
+  if(sb){
+   const {data,error}=await sb.from('notes').insert({workspace_id:activeWs,owner_id:user.id,title:n.title,body:n.body,folder:n.folder,is_shared:true}).select('*').single();
+   if(error){toast('문서 생성 실패: '+error.message);return}
+   n=data;
+  }
+  // 서버에 생성된 문서를 화면의 notes 배열에도 즉시 반영해야 편집기가 해당 문서를 찾을 수 있음
+  notes=notes.filter(x=>x.id!==n.id);
+  notes.unshift(n);
+  selected=n.id;
+  if(!sb)saveLocal();
+  renderList();
+  selectNote(n.id);
+  const title=$('noteTitle');
+  if(title){title.focus();title.select();}
+  $('saveStatus').textContent='새 문서가 생성되었습니다';
+  toast('새 문서를 만들었습니다. 내용을 입력하세요.');
+ }catch(e){toast('문서 생성 중 오류: '+(e?.message||e))}
+ finally{if(btn)btn.disabled=false}
+}
 async function deleteCurrent(){let i=notes.findIndex(n=>n.id===selected);if(i<0)return;if(!confirm('이 문서를 삭제할까요?'))return;if(sb){const {error}=await sb.from('notes').delete().eq('id',selected);if(error){toast(error.message);return}}notes.splice(i,1);selected=null;if(!sb)saveLocal();renderList();blank()}
 async function toggleStar(){let n=notes.find(x=>x.id===selected);if(!n)return;n.is_starred=!n.is_starred;if(sb){const {error}=await sb.from('notes').update({is_starred:n.is_starred}).eq('id',n.id);if(error){toast(error.message);return}}else saveLocal();$('starBtn').textContent=n.is_starred?'★ 즐겨찾기':'☆ 즐겨찾기';renderList()}
 function openModal(s){$('modal').innerHTML=s;$('modalBack').style.display='flex'}function closeModal(){$('modalBack').style.display='none'}
