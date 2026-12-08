@@ -196,3 +196,34 @@ function openDeleteWorkspace() {
     renderAll();
   };
 }
+
+/* ---------- 워크스페이스 이름·설명 변경 (소유자·관리자) ---------- */
+function openRenameWorkspace() {
+  const ws = workspaces.find(w => w.id === activeWs);
+  if (!ws) return;
+  if (sb && !['owner', 'admin'].includes(ws.role)) return toast('워크스페이스 이름은 소유자나 관리자만 바꿀 수 있습니다.');
+  openModal(`<h3>워크스페이스 이름·설명 변경</h3>
+    <p>바꾼 이름은 이 워크스페이스의 모든 구성원에게 보입니다.</p>
+    <label>이름<input id="rnName" value="${esc(ws.name)}" maxlength="100" autocomplete="off"></label>
+    <label>설명 (선택)<input id="rnDesc" value="${esc(ws.description || '')}" maxlength="200" autocomplete="off"></label>
+    <div class="modal-actions"><button class="secondary" id="rnCancel">취소</button><button id="rnSave">저장</button></div>`);
+  $('rnCancel').onclick = closeModal;
+  $('rnName').focus(); $('rnName').select();
+  const save = async () => {
+    const name = $('rnName').value.trim(), description = $('rnDesc').value.trim();
+    if (!name) return toast('이름을 입력하세요.');
+    if (name === ws.name && description === (ws.description || '')) return closeModal();
+    $('rnSave').disabled = true;
+    if (sb) {
+      const { data, error } = await sb.from('workspaces').update({ name, description }).eq('id', ws.id).select('id');
+      if (error || !data?.length) { $('rnSave').disabled = false; return toast('바꾸지 못했습니다: ' + (error ? error.message : '권한이 없습니다.')); }
+    }
+    ws.name = name; ws.description = description;
+    if (!sb) saveLocal();
+    closeModal(); renderWorkspace();
+    if (typeof staffMode !== 'undefined' && staffMode) renderStaff(); else if (selected) selectNote(selected);
+    toast('워크스페이스 이름을 바꿨습니다.');
+  };
+  $('rnSave').onclick = save;
+  ['rnName', 'rnDesc'].forEach(id => $(id).onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+}
