@@ -3,7 +3,7 @@
 // - 지금 같은 문서를 보고 있는 구성원 표시(presence)
 // - 두 사람이 동시에 고치면 몰래 덮어쓰지 않고 어느 쪽을 남길지 묻기
 let rtChannel = null, rtWs = null, rtEverSubscribed = false, presenceState = {}, memberNames = {};
-let lastLocalEdit = 0, savingNow = false, deletingId = null;
+let onlineSince = new Date().toISOString(), lastLocalEdit = 0, savingNow = false, deletingId = null;
 
 function myName() {
   const m = user?.user_metadata || {};
@@ -40,7 +40,7 @@ function connectChannel(ws, filter) {
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'staff_assignments' }, () => onStaffChange())
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter }, p => onChatMessage('INSERT', p.new))
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages', filter }, p => onChatMessage('UPDATE', p.new))
-    .on('presence', { event: 'sync' }, () => { presenceState = rtChannel ? rtChannel.presenceState() : {}; renderPresence(); })
+    .on('presence', { event: 'sync' }, () => { presenceState = rtChannel ? rtChannel.presenceState() : {}; renderPresence(); renderOnline(); })
     .subscribe(status => {
       if (status !== 'SUBSCRIBED') return;
       trackPresence();
@@ -50,11 +50,13 @@ function connectChannel(ws, filter) {
 }
 function stopRealtime() {
   try { if (rtChannel && sb) sb.removeChannel(rtChannel); } catch (e) {}
-  rtChannel = null; rtWs = null; presenceState = {}; renderPresence();
+  rtChannel = null; rtWs = null; presenceState = {}; renderPresence(); renderOnline();
 }
 function trackPresence() {
   if (!rtChannel) return;
-  const r = rtChannel.track({ name: myName(), note: selected || null });
+  // 어디를 보고 있는지(문서·채팅·인력운영)만 알림. 문서 제목은 보내지 않고, 받는 쪽이 볼 수 있는 문서만 제목을 표시
+  const mode = (typeof chatMode !== 'undefined' && chatMode) ? 'chat' : (typeof staffMode !== 'undefined' && staffMode) ? 'staff' : 'doc';
+  const r = rtChannel.track({ name: myName(), note: mode === 'doc' ? (selected || null) : null, mode, since: onlineSince });
   if (r && r.catch) r.catch(() => {});
 }
 
@@ -165,4 +167,45 @@ async function syncFromServer() {
   const ids = new Set(data.map(r => r.id));
   notes.filter(n => n.workspace_id === ws && !ids.has(n.id)).map(n => n.id).forEach(removeRemote);
   data.forEach(applyRemote);
+}
+
+/* ---------- 접속 중인 사용자 ---------- */
+// presence 키는 사용자 id. 같은 사람이 여러 탭으로 접속해도 한 명으로 셈
+function onlineUsers() {
+  return Object.entries(presenceState).map(([id, metas]) => ({ id, ...(metas[metas.length - 1] || {}) }))
+    .sort((a, b) => (a.id === user?.id ? -1 : b.id === user?.id ? 1 : String(a.name).localeCompare(String(b.name), 'ko')));
+}
+const isOnline = id => !!(presenceState[id] && presenceState[id].length);
+function whereLabel(o) {
+  if (o.mode === 'chat') return '채팅 중';
+  if (o.mode === 'staff') return '인력운영 보는 중';
+  if (o.note) { const n = notes.find(x => x.id === o.note); return n ? `「${n.title || '제목 없음'}」 보는 중` : '문서 보는 중'; }
+  return '문서 목록';
+}
+function renderOnline() {
+  const nav = $('onlineNav'); if (!nav) return;
+  if (!sb || !user) { nav.hidden = true; return; }
+  const list = onlineUsers(), n = list.length || 1;
+  nav.hidden = false;
+  $('onlineCount').textContent = n;
+  nav.setAttribute('aria-label', `접속 중 ${n}명, 목록 보기`);
+  if ($('onlineList')) drawOnlineList();
+  if (typeof chatMode !== 'undefined' && chatMode && typeof renderRoomList === 'function') renderRoomList();
+}
+function openOnline() {
+  openModal(`<h3>접속 중인 구성원</h3><p class="muted">${esc(workspaces.find(w => w.id === activeWs)?.name || '')} 워크스페이스에 지금 접속한 사람입니다. 실시간으로 바뀝니다.</p><div id="onlineList"></div><div class="modal-actions"><button class="secondary" id="onClose">닫기</button></div>`);
+  $('onClose').onclick = closeModal;
+  drawOnlineList();
+}
+function drawOnlineList() {
+  const box = $('onlineList'); if (!box) return;
+  const list = onlineUsers();
+  const offline = Object.keys(memberNames).filter(id => !isOnline(id) && id !== user?.id);
+  box.innerHTML = (list.length ? list : [{ id: user?.id, name: myName(), mode: 'doc' }]).map(o => `<div class="member-row"><span class="online-dot" aria-hidden="true"></span><div class="member-who"><b>${esc(o.id === user?.id ? myName() + ' (나)' : (memberNames[o.id] || o.name || '구성원'))}</b><small>${esc(whereLabel(o))}</small></div>${o.id !== user?.id && typeof openChat === 'function' ? `<button class="secondary" data-dmto="${esc(o.id)}">1:1 대화</button>` : ''}</div>`).join('')
+    + (offline.length ? `<h4>접속하지 않음 ${offline.length}명</h4><p class="muted">${offline.map(id => esc(memberNames[id])).join(', ')}</p>` : '');
+  box.querySelectorAll('[data-dmto]').forEach(b => b.onclick = async () => {
+    const { data, error } = await sb.rpc('get_dm_room', { target_workspace: activeWs, other_user: b.dataset.dmto });
+    if (error) return toast('대화를 열 수 없습니다: ' + error.message);
+    closeModal(); await openChat(true); await loadRooms(); renderRoomList(); openRoom(data);
+  });
 }

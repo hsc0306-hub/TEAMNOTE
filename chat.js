@@ -39,6 +39,7 @@ function exitChat() {
   markChatNav();
 }
 function markChatNav() {
+  if (typeof trackPresence === 'function') trackPresence();
   $('chatNav').classList.toggle('active', chatMode);
   if (chatMode) document.querySelectorAll('.nav[data-view]').forEach(e => e.classList.remove('active'));
   else if (!staffMode) document.querySelectorAll('.nav[data-view]').forEach(e => e.classList.toggle('active', e.dataset.view === view));
@@ -90,7 +91,7 @@ function renderChat() {
       <button class="secondary chat-newdm" id="chatNewDm">+ 새 대화</button>
     </aside>
     <section class="chat-main" aria-label="대화">
-      <header class="chat-head"><button class="ghost chat-back" id="chatBack" aria-label="대화방 목록으로">← 목록</button><div class="chat-head-text"><h3 id="chatTitle"></h3><small id="chatSub" class="muted"></small></div><button class="secondary" id="chatPeople" hidden>참여자</button></header>
+      <header class="chat-head"><button class="ghost chat-back" id="chatBack" aria-label="대화방 목록으로">← 목록</button><div class="chat-head-text"><h3 id="chatTitle"></h3><small id="chatSub" class="muted"></small></div><button class="secondary" id="chatPeople" hidden>참여자</button><button class="ghost danger" id="chatLeave" hidden>나가기</button></header>
       <div class="chat-msgs" id="chatMsgs" role="log" aria-live="polite" tabindex="0"></div>
       <div class="chat-compose">
         <div class="chat-pending" id="chatPending"></div>
@@ -106,6 +107,7 @@ function renderChat() {
   renderRoomList();
   $('chatNewDm').onclick = openNewChat;
   $('chatPeople').onclick = openRoomPeople;
+  $('chatLeave').onclick = () => leaveRoom(chatRooms.find(x => x.id === chatRoomId));
   $('chatBack').onclick = () => { $('chatWrap').classList.remove('room-open'); };
   $('chatAttach').onclick = pickChatFiles;
   $('chatSend').onclick = sendChat;
@@ -115,8 +117,8 @@ function renderChat() {
   input.onblur = () => setTimeout(hideAc, 150);
   input.onpaste = e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addPending(fs); } };
   const box = $('chatMsgs');
-  box.ondragover = e => { e.preventDefault(); };
-  box.ondrop = e => { const fs = [...(e.dataTransfer?.files || [])]; if (fs.length) { e.preventDefault(); addPending(fs); } };
+  // 대화 화면 어디에 놓아도(입력창 포함) 보낼 파일로 추가
+  dropZone(document.querySelector('.chat-main'), '여기에 놓으면 보낼 파일로 추가됩니다', files => { if (!chatRoomId) return toast('먼저 대화방을 고르세요.'); addPending(files); $('chatInput').focus(); });
   box.onscroll = () => { if (box.scrollTop < 40 && chatHasMore && !chatLoadingOlder) loadOlder(); };
 }
 function renderRoomList() {
@@ -125,7 +127,7 @@ function renderRoomList() {
     const u = chatUnread[r.id] || {}, n = u.unread || 0;
     return `<button class="chat-room ${r.id === chatRoomId ? 'on' : ''}" data-room="${esc(r.id)}">
       <span class="chat-room-icon ${r.kind}" aria-hidden="true">${r.kind === 'workspace' ? '#' : esc((r.name || '?').slice(0, 1))}</span>
-      <span class="chat-room-name">${esc(r.name)}${r.kind === 'group' ? ` <small class="chat-room-count" aria-label="참여자 ${r.members.length}명">${r.members.length}</small>` : ''}</span>${n ? `<span class="nav-badge ${u.mentions ? 'mention' : ''}" aria-label="안 읽은 메시지 ${n}개">${n > 99 ? '99+' : n}</span>` : ''}</button>`;
+      <span class="chat-room-name">${esc(r.name)}${r.kind === 'dm' && isOnline(r.other) ? ' <span class="online-dot" title="접속 중" aria-label="접속 중"></span>' : ''}${r.kind === 'group' ? ` <small class="chat-room-count" aria-label="참여자 ${r.members.length}명">${r.members.length}</small>` : ''}</span>${n ? `<span class="nav-badge ${u.mentions ? 'mention' : ''}" aria-label="안 읽은 메시지 ${n}개">${n > 99 ? '99+' : n}</span>` : ''}</button>`;
   };
   const ws = chatRooms.filter(r => r.kind === 'workspace'), dms = chatRooms.filter(r => r.kind === 'dm');
   const groups = chatRooms.filter(r => r.kind === 'group');
@@ -172,7 +174,7 @@ function openRoomPeople() {
   const r = chatRooms.find(x => x.id === chatRoomId); if (!r || r.kind === 'workspace') return;
   const others = Object.keys(memberNames).filter(id => !r.members.includes(id)).sort((x, y) => memberNames[x].localeCompare(memberNames[y], 'ko'));
   const list = r.members.map(id => `<li>${esc(id === user.id ? myName() + ' (나)' : (memberNames[id] || '워크스페이스를 나간 구성원'))}</li>`).join('');
-  openModal(r.kind === 'dm' ? `<h3>1:1 대화</h3><p>${esc(r.name)}님과 둘만 보는 대화입니다.</p><ul class="del-list">${list}</ul><div class="modal-actions"><button class="secondary" id="rpClose">닫기</button></div>` : `
+  openModal(r.kind === 'dm' ? `<h3>1:1 대화</h3><p>${esc(r.name)}님과 둘만 보는 대화입니다.</p><ul class="del-list">${list}</ul><div class="modal-actions"><button class="ghost danger" id="rpLeave" style="margin-right:auto">대화방 나가기</button><button class="secondary" id="rpClose">닫기</button></div>` : `
     <h3>${esc(r.name)}</h3>
     <label>대화방 이름<input id="rpName" value="${esc(r.name)}" maxlength="50" autocomplete="off"></label>
     <div class="modal-actions" style="margin-top:0"><button class="secondary" id="rpRename">이름 저장</button></div>
@@ -181,6 +183,7 @@ function openRoomPeople() {
     <div class="modal-actions"><button class="ghost danger" id="rpLeave" style="margin-right:auto">대화방 나가기</button><button class="secondary" id="rpClose">닫기</button></div>`);
   $('modal').classList.add('wide');
   $('rpClose').onclick = closeModal;
+  $('rpLeave').onclick = () => { closeModal(); leaveRoom(r); };
   if (r.kind === 'dm') return;
   const picked = () => [...document.querySelectorAll('.pick input:checked')].map(i => i.value);
   document.querySelectorAll('.pick input').forEach(i => i.onchange = () => { $('rpAdd').disabled = !picked().length; });
@@ -197,14 +200,22 @@ function openRoomPeople() {
     closeModal(); await loadRooms(); renderRoomList(); openRoom(r.id);
     toast(`${p.map(id => memberNames[id]).join(', ')}님을 초대했습니다.`);
   };
-  $('rpLeave').onclick = async () => {
-    if (!confirm(`${r.name} 대화방에서 나갈까요? 다시 들어오려면 다른 참여자가 초대해야 합니다.${r.members.length <= 1 ? ' 마지막 참여자라서 대화 내용도 모두 삭제됩니다.' : ''}`)) return;
-    const { error } = await sb.rpc('leave_group_room', { target_room: r.id });
-    if (error) return toast('나가지 못했습니다: ' + error.message);
-    closeModal(); chatRoomId = null; await loadRooms(); renderChat();
-    const w = chatRooms.find(x => x.kind === 'workspace'); if (w) openRoom(w.id);
-    toast('대화방에서 나왔습니다.');
-  };
+
+}
+
+async function leaveRoom(r) {
+  if (!r || r.kind === 'workspace') return;
+  const last = r.members.length <= 1 || (r.kind === 'dm' && !r.members.includes(r.other));
+  const msg = r.kind === 'dm'
+    ? `${r.name}님과의 1:1 대화에서 나갈까요?\n\n내 목록에서 사라지고 지금까지의 대화는 더 이상 볼 수 없습니다. 상대방은 계속 볼 수 있어요.\n다시 대화를 시작하면 그 이후 메시지만 보입니다.${last ? '\n두 사람 모두 나가면 대화 내용이 삭제됩니다.' : ''}`
+    : `${r.name} 대화방에서 나갈까요?\n\n다시 들어오려면 다른 참여자가 초대해야 합니다.${last ? '\n마지막 참여자라서 대화 내용도 모두 삭제됩니다.' : ''}`;
+  if (!confirm(msg)) return;
+  const { error } = await sb.rpc('leave_chat_room', { target_room: r.id });
+  if (error) return toast('나가지 못했습니다: ' + error.message);
+  delete chatUnread[r.id]; updateChatBadge();
+  chatRoomId = null; await loadRooms(); renderChat();
+  const w = chatRooms.find(x => x.kind === 'workspace'); if (w) openRoom(w.id);
+  toast(`${r.name} 대화방에서 나왔습니다.`);
 }
 
 /* ---------- 메시지 ---------- */
@@ -216,6 +227,7 @@ async function openRoom(id) {
   const names = r.members.filter(id => id !== user.id).map(id => memberNames[id] || '?');
   $('chatSub').textContent = r.kind === 'workspace' ? `구성원 ${Object.keys(memberNames).length}명 모두` : r.kind === 'dm' ? '둘만 보는 1:1 대화' : `참여자 ${r.members.length}명 · 나, ${names.slice(0, 5).join(', ')}${names.length > 5 ? ' 외 ' + (names.length - 5) + '명' : ''}`;
   $('chatPeople').hidden = r.kind === 'workspace';
+  $('chatLeave').hidden = r.kind === 'workspace';
   $('chatInput').value = ''; autoGrow($('chatInput')); renderPending();
   renderRoomList();
   $('chatMsgs').innerHTML = '<p class="muted" style="padding:16px">불러오는 중...</p>';

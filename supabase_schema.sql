@@ -1,4 +1,4 @@
--- TEAMNOTE v2.10: multi-workspace schema
+-- TEAMNOTE v2.11: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -773,7 +773,81 @@ grant execute on function public.add_group_members(uuid, uuid[]) to authenticate
 grant execute on function public.rename_group_room(uuid, text) to authenticated;
 grant execute on function public.leave_group_room(uuid) to authenticated;
 
+-- 14) 대화방 나가기 (v2.11): 1:1·그룹 모두 나갈 수 있음
+--     1:1을 나갔다가 다시 대화하면 다시 들어온 뒤의 메시지만 보임 (visible_from)
+alter table public.chat_room_members add column if not exists visible_from timestamptz not null default '-infinity';
+
+create or replace function public.can_see_chat_message(target_room uuid, sent_at timestamptz)
+returns boolean language sql stable security definer set search_path=public
+as $$ select public.can_access_room(target_room) and exists (
+  select 1 from public.chat_rooms r where r.id = target_room and (r.kind = 'workspace' or exists (
+    select 1 from public.chat_room_members cm where cm.room_id = r.id and cm.user_id = auth.uid() and cm.visible_from <= sent_at))) $$;
+revoke all on function public.can_see_chat_message(uuid, timestamptz) from public;
+grant execute on function public.can_see_chat_message(uuid, timestamptz) to authenticated;
+drop policy if exists "chat_messages_select" on public.chat_messages;
+create policy "chat_messages_select" on public.chat_messages for select to authenticated
+  using (public.can_see_chat_message(room_id, created_at));
+
+create or replace function public.leave_chat_room(target_room uuid)
+returns void language plpgsql security definer set search_path=public
+as $$ begin
+  if not exists (select 1 from public.chat_rooms where id = target_room and kind in ('dm','group')) then
+    raise exception '전체 대화방은 나갈 수 없습니다. 워크스페이스에서 나가려면 구성원 · 초대에서 나가기를 이용하세요.';
+  end if;
+  delete from public.chat_room_members where room_id = target_room and user_id = auth.uid();
+  delete from public.chat_reads where room_id = target_room and user_id = auth.uid();
+  -- 마지막 사람이 나가면 대화방과 메시지를 정리
+  if not exists (select 1 from public.chat_room_members where room_id = target_room) then
+    delete from public.chat_rooms where id = target_room;
+  end if;
+end $$;
+create or replace function public.leave_group_room(target_room uuid)
+returns void language sql security definer set search_path=public
+as $$ select public.leave_chat_room(target_room) $$;
+revoke all on function public.leave_chat_room(uuid) from public;
+grant execute on function public.leave_chat_room(uuid) to authenticated;
+
+-- 1:1 다시 열기: 나간 사람은 지금부터 보이도록 다시 참여
+create or replace function public.get_dm_room(target_workspace uuid, other_user uuid)
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare rid uuid; k text; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  if other_user = auth.uid() then raise exception '나와의 1:1 대화는 만들 수 없습니다.'; end if;
+  if not public.is_workspace_member(target_workspace)
+     or not exists (select 1 from public.workspace_members m where m.workspace_id = target_workspace and m.user_id = other_user) then
+    raise exception '같은 워크스페이스 구성원과만 대화할 수 있습니다.';
+  end if;
+  k := least(auth.uid()::text, other_user::text) || ':' || greatest(auth.uid()::text, other_user::text);
+  select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'dm' and dm_key = k;
+  if rid is null then
+    insert into public.chat_rooms(workspace_id, kind, dm_key) values (target_workspace, 'dm', k)
+      on conflict do nothing returning id into rid;
+    if rid is null then select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'dm' and dm_key = k; end if;
+    insert into public.chat_room_members(room_id, user_id) values (rid, auth.uid()), (rid, other_user) on conflict do nothing;
+  else
+    insert into public.chat_room_members(room_id, user_id, visible_from) values (rid, auth.uid(), now()), (rid, other_user, now()) on conflict do nothing;
+  end if;
+  return rid;
+end $$;
+
+-- 안 읽은 수: 다시 들어온 뒤 메시지만
+create or replace function public.chat_unread_counts(target_workspace uuid)
+returns table(room_id uuid, unread int, mentions int)
+language sql stable security definer set search_path=public
+as $$ select r.id,
+    count(m.id)::int,
+    (count(m.id) filter (where auth.uid() = any(m.mentions)))::int
+  from public.chat_rooms r
+  left join public.chat_reads cr on cr.room_id = r.id and cr.user_id = auth.uid()
+  left join public.workspace_members wm on wm.workspace_id = r.workspace_id and wm.user_id = auth.uid()
+  left join public.chat_room_members cm on cm.room_id = r.id and cm.user_id = auth.uid()
+  left join public.chat_messages m on m.room_id = r.id and m.deleted_at is null and m.author_id <> auth.uid()
+    and m.created_at > coalesce(cr.last_read_at, greatest(wm.joined_at, cm.visible_from), '-infinity'::timestamptz)
+    and m.created_at >= coalesce(cm.visible_from, '-infinity'::timestamptz)
+  where r.workspace_id = target_workspace and public.can_access_room(r.id)
+  group by r.id $$;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 10 $$;
+returns int language sql immutable as $$ select 11 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

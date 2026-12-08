@@ -1,5 +1,5 @@
 // TEAMNOTE 부가 기능: DB 업데이트 확인, 버전 기록, 댓글, 사진·파일 첨부
-const REQUIRED_DB_VERSION = 10;
+const REQUIRED_DB_VERSION = 11;
 let dbVersion = null, commentsOpen = false, commentList = [], commentCounts = {}, showResolved = false, pendingQuote = '';
 const signedCache = {};
 const curNote = () => notes.find(n => n.id === selected);
@@ -244,6 +244,7 @@ async function uploadFiles(files, pos) {
   if (!n || !files.length) return false;
   if (!sb) { toast('첨부는 클라우드 모드에서 쓸 수 있습니다.'); return true; }
   if (needDb()) return true;
+  if (!canEditNow()) { toast('보기 전용 구성원은 파일을 첨부할 수 없습니다.'); return true; }
   const noteId = n.id;
   for (const f of files) {
     if (f.size > MAX_FILE) { toast(`${f.name}: 20MB 이하 파일만 올릴 수 있습니다.`); continue; }
@@ -294,3 +295,34 @@ async function removeNoteFiles(n) {
     if (paths.length) await sb.storage.from('attachments').remove(paths);
   } catch (e) {}
 }
+
+/* ---------- 끌어다 놓기로 첨부 ---------- */
+// 파일을 끌고 있는지
+const dragHasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+// 놓는 영역에 안내 표시: dragover가 멈추면 잠시 뒤 자동으로 사라짐
+function dropZone(el, label, onDrop) {
+  if (!el || el.dataset.dropZone) return;
+  el.dataset.dropZone = '1';
+  el.classList.add('drop-zone');
+  el.setAttribute('data-drop-label', label);
+  let t = null;
+  el.addEventListener('dragover', e => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+    el.classList.add('drag-over'); clearTimeout(t); t = setTimeout(() => el.classList.remove('drag-over'), 200);
+  });
+  el.addEventListener('drop', e => {
+    el.classList.remove('drag-over');
+    if (!dragHasFiles(e) || e.defaultPrevented) return;   // 본문 편집기가 직접 처리한 경우는 건너뜀
+    e.preventDefault();
+    const files = [...(e.dataTransfer.files || [])];
+    if (files.length) onDrop(files, e);
+  });
+}
+// 놓을 수 없는 곳에 파일을 떨어뜨려 브라우저가 그 파일을 열고 앱을 떠나는 것을 막음
+window.addEventListener('dragover', e => { if (dragHasFiles(e)) e.preventDefault(); });
+window.addEventListener('drop', e => {
+  if (!dragHasFiles(e) || e.defaultPrevented) return;
+  e.preventDefault();
+  if (!e.target.closest || !e.target.closest('.drop-zone')) toast('파일은 문서 본문이나 채팅 화면에 놓아 주세요.');
+});

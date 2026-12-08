@@ -64,7 +64,7 @@ async function openMembers() {
       : `<span class="role-tag">${esc(ROLE_LABEL[m.role] || m.role)}</span>`;
     const act = canManage(m) ? `<button class="ghost danger" data-remove="${esc(m.user_id)}" data-name="${esc(m.display_name)}">내보내기</button>`
       : (me && m.role !== 'owner' ? `<button class="ghost danger" id="leaveWs">나가기</button>` : '');
-    return `<div class="member-row"><div class="member-who"><b>${esc(m.display_name)}${me ? ' (나)' : ''}</b><small>${esc(m.email || '이메일 없음')}</small></div>${role}${act}</div>`;
+    return `<div class="member-row"><div class="member-who"><b>${typeof isOnline === 'function' && isOnline(m.user_id) ? '<span class="online-dot" title="접속 중" aria-label="접속 중"></span>' : ''}${esc(m.display_name)}${me ? ' (나)' : ''}</b><small>${esc(m.email || '이메일 없음')}</small></div>${role}${act}</div>`;
   }).join('');
   const now = Date.now();
   const invRows = invites.map(i => {

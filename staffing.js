@@ -79,6 +79,7 @@ function exitStaff() {
   markStaffNav();
 }
 function markStaffNav() {
+  if (typeof trackPresence === 'function') trackPresence();
   $('staffNav').classList.toggle('active', staffMode);
   if (staffMode) document.querySelectorAll('.nav[data-view]').forEach(e => e.classList.remove('active'));
   else document.querySelectorAll('.nav[data-view]').forEach(e => e.classList.toggle('active', e.dataset.view === view));
@@ -113,12 +114,22 @@ const sortedMembers = list => [...list].sort((a, b) => (a.sort - b.sort) || a.na
 const fmtDay = d => d ? String(d).slice(0, 10).replace(/-/g, '.') : '';
 const projPeriod = p => [(p.start_date || p.end_date) ? `${fmtDay(p.start_date)} ~ ${fmtDay(p.end_date)}`.replace(/^ ~ /, '~ ') : '', p.period_note || ''].filter(Boolean).join(' ');
 
-// 그 달에 이 직원이 실제로 일하는 곳(배정이 없으면 기본 소속)
+// 기본 소속 프로젝트의 그 달 상태: in(기간 안) · open(기간 정보 없음) · out(기간 밖) · none(소속 없음)
+function homeState(m, ym) {
+  const p = m.home_project_id && projById(m.home_project_id);
+  if (!p) return 'none';
+  if (!p.start_date && !p.end_date) return 'open';
+  if (p.start_date && ym < ymFromDate(p.start_date)) return 'out';
+  if (p.end_date && ym > ymFromDate(p.end_date)) return 'out';
+  return 'in';
+}
+// 그 달에 이 직원이 실제로 일하는 곳(배정이 없으면 기본 소속, 소속 프로젝트 기간 밖이면 미배정)
 function effective(m, ym) {
   const as = memberAsg(m.id, ym);
   if (as.length) return as.map(a => ({ key: a.project_id ? 'p:' + a.project_id : 'l:' + a.label, name: asgName(a) }));
-  if (m.home_project_id && projById(m.home_project_id)) return [{ key: 'p:' + m.home_project_id, name: projById(m.home_project_id).name }];
-  return [{ key: 'none', name: '미정' }];
+  const st = homeState(m, ym);
+  if (st === 'in' || st === 'open') return [{ key: 'p:' + m.home_project_id, name: projById(m.home_project_id).name }];
+  return [{ key: 'none', name: '미배정' }];
 }
 
 /* ---------- 그리기 ---------- */
@@ -140,7 +151,7 @@ function renderStaff() {
   const homeCount = pid => active.filter(m => m.home_project_id === pid).length;
   const sumRow = (key, nameCell, cat, period, home) => `<tr>${nameCell}<td>${esc(cat)}</td><td class="st-period">${esc(period)}</td><td class="num">${home}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${counts[key]?.[ym] || ''}</td>`).join('')}</tr>`;
   const sumBody = projects.map(p => sumRow('p:' + p.id, `<th scope="row"><button class="st-link" data-proj="${esc(p.id)}"><span class="dot" style="background:${esc(p.color)}"></span>${esc(p.name)}</button></th>`, p.category, projPeriod(p), homeCount(p.id) || ''))
-    .concat(Object.entries(labelRows).map(([k, n]) => sumRow(k, `<th scope="row"><span class="dot" style="background:${k === 'none' ? '#98a2b3' : hashColor(n)}"></span>${esc(n)}</th>`, k === 'none' ? '소속 없음' : '직접 입력', '', ''))).join('');
+    .concat(Object.entries(labelRows).map(([k, n]) => sumRow(k, `<th scope="row"><span class="dot" style="background:${k === 'none' ? '#98a2b3' : hashColor(n)}"></span>${esc(n)}</th>`, k === 'none' ? '소속 없음·프로젝트 기간 밖' : '직접 입력', '', ''))).join('');
   const total = `<tr class="st-total"><th scope="row">합계</th><td></td><td></td><td class="num">${active.length}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${active.length}</td>`).join('')}</tr>`;
 
   // 직원별 월간 배정 (기본 소속별로 묶음)
@@ -156,7 +167,15 @@ function renderStaff() {
       while (k + span < months.length && memberAsg(m.id, months[k + span]).map(a => a.id).join(',') === key) span++;
       const nowIn = months.slice(k, k + span).includes(nowYm);
       if (!as.length) {
-        for (let s = 0; s < span; s++) cells += `<td class="st-cell home ${months[k + s] === nowYm ? 'now' : ''}" data-m="${esc(m.id)}" data-ym="${months[k + s]}" ${edit ? 'tabindex="0" role="button"' : ''} aria-label="${esc(m.name)} ${ymLong(months[k + s])} 기본 소속${edit ? ', 배정 추가' : ''}"></td>`;
+        const hp = projById(m.home_project_id);
+        for (let s = 0; s < span; s++) {
+          const ym2 = months[k + s], st = homeState(m, ym2);
+          const prevSt = s > 0 ? homeState(m, months[k + s - 1]) : (k > 0 && !memberAsg(m.id, months[k - 1]).length ? homeState(m, months[k - 1]) : '');
+          const nextSt = s < span - 1 ? homeState(m, months[k + s + 1]) : '';
+          const first = st === 'in' && prevSt !== 'in', last = st === 'in' && nextSt !== 'in';
+          const what = st === 'in' ? `${hp.name} (소속 프로젝트 기간)` : st === 'out' ? '미배정 (소속 프로젝트 기간 밖)' : st === 'none' ? '미배정 (소속 없음)' : '기본 소속';
+          cells += `<td class="st-cell home ${st === 'in' ? 'home-in' : st === 'out' || st === 'none' ? 'home-out' : ''} ${first ? 'run-first' : ''} ${last ? 'run-last' : ''} ${ym2 === nowYm ? 'now' : ''}" ${st === 'in' ? `style="--c:${esc(hp.color)}"` : ''} title="${esc(what)}" data-m="${esc(m.id)}" data-ym="${ym2}" ${edit ? 'tabindex="0" role="button"' : ''} aria-label="${esc(m.name)} ${ymLong(ym2)} ${esc(what)}${edit ? ', 배정 추가' : ''}">${first ? `<span class="home-label">${esc(hp.name)}</span>` : ''}</td>`;
+        }
       } else {
         const label = as.map(asgName).join(' / '), plan = as.every(a => a.status === '예정'), c = asgColor(as[0]);
         const title = as.map(a => `${asgName(a)} (${ymLong(ymFromDate(a.start_month))}~${ymLong(ymFromDate(a.end_month))}, ${a.status})${a.note ? ' - ' + a.note : ''}`).join('\n');
@@ -167,7 +186,7 @@ function renderStaff() {
     const memo = [m.duty, m.note].filter(Boolean).join(' · ');
     return `<tr class="${m.active ? '' : 'inactive'}"><td class="num st-no">${i + 1}</td><th scope="row" class="st-name"><button class="st-link" data-mem="${esc(m.id)}">${esc(m.name)}${m.active ? '' : ' <small>(비활성)</small>'}</button></th><td class="st-memo" title="${esc(memo)}">${esc(memo)}</td>${cells}</tr>`;
   };
-  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${cols}" scope="rowgroup">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>소속 없음<span class="st-gmeta">${g.list.length}명</span>`}</th></tr>${g.list.map(memberRow).join('')}`).join('');
+  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${cols}" scope="rowgroup"><span class="st-gwrap">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>소속 없음<span class="st-gmeta">${g.list.length}명</span>`}</span></th></tr>${g.list.map(memberRow).join('')}`).join('');
 
   const empty = !staffData.members.length && !staffData.projects.length;
   box.innerHTML = `<div class="st-wrap">
@@ -181,9 +200,9 @@ function renderStaff() {
     ${empty ? `<div class="st-empty"><b>아직 인력운영 데이터가 없습니다.</b><p>엑셀에서 변환한 파일을 <b>가져오기</b>로 불러오거나, 프로젝트와 직원을 직접 추가하세요.</p>${edit ? '<button id="stImport2">파일 가져오기</button>' : ''}</div>` : `
     <section class="st-sum-wrap" aria-labelledby="stSumTitle"><h3 id="stSumTitle">프로젝트별 인원 <small>달마다 실제로 일하는 곳 기준</small></h3>
       <div class="st-scroll"><table class="st-table st-sum"><thead>${monthHead('<th colspan="4"></th>')}${monthRow('<th scope="col">프로젝트</th><th scope="col">구분</th><th scope="col">기간</th><th scope="col">소속</th>')}</thead><tbody>${sumBody}${total}</tbody></table></div></section>
-    <section aria-labelledby="stGridTitle"><h3 id="stGridTitle">직원별 월간 배정 <small>${edit ? '칸을 누르면 그 달의 배정을 추가·수정합니다. 빈 칸은 기본 소속 업무입니다.' : '빈 칸은 기본 소속 업무입니다.'}</small></h3>
-      <div class="st-legend"><span><i class="lg asg"></i>확정 배정</span><span><i class="lg plan"></i>예정 배정</span><span><i class="lg home"></i>기본 소속</span><span><i class="lg now"></i>이번 달</span></div>
-      <div class="st-scroll"><table class="st-table st-grid"><thead>${monthHead('<th colspan="3"></th>')}${monthRow('<th scope="col">#</th><th scope="col">직원</th><th scope="col">업무·비고</th>')}</thead><tbody>${gridBody}</tbody></table></div></section>`}
+    <section aria-labelledby="stGridTitle"><h3 id="stGridTitle">직원별 월간 배정 <small>${edit ? '칸을 누르면 그 달의 배정을 추가·수정합니다. 프로젝트 기간은 프로젝트 이름을 눌러 정합니다.' : '프로젝트 기간에 맞춰 표시됩니다.'}</small></h3>
+      <div class="st-legend"><span><i class="lg asg"></i>확정 배정</span><span><i class="lg plan"></i>예정 배정</span><span><i class="lg home-in"></i>소속 프로젝트 기간</span><span><i class="lg home"></i>기본 소속(기간 정보 없음)</span><span><i class="lg home-out"></i>미배정(기간 밖·소속 없음)</span><span><i class="lg now"></i>이번 달</span></div>
+      <div class="st-scroll"><table class="st-table st-grid"><thead>${monthHead('<th class="st-no"></th><th class="st-name"></th><th></th>')}${monthRow('<th scope="col" class="st-no">#</th><th scope="col" class="st-name">직원</th><th scope="col">업무·비고</th>')}</thead><tbody>${gridBody}</tbody></table></div></section>`}
   </div>`;
 
   $('stStart').onchange = e => { if (e.target.value) { saveStaffView({ ...v, start: e.target.value }); renderStaff(); } };
@@ -356,7 +375,7 @@ function exportStaffCsv() {
   const rows = [['기본 소속', '직원', '업무', '비고', '재직', ...months.map(ymLong)]];
   sortedProjects().map(p => p.id).concat([null]).forEach(pid => {
     sortedMembers(staffData.members.filter(m => pid ? m.home_project_id === pid : (!m.home_project_id || !projById(m.home_project_id)))).forEach(m => {
-      rows.push([pid ? projById(pid).name : '소속 없음', m.name, m.duty, m.note, m.active ? 'Y' : 'N', ...months.map(ym => memberAsg(m.id, ym).map(a => asgName(a) + (a.status === '예정' ? '(예정)' : '')).join(' / '))]);
+      rows.push([pid ? projById(pid).name : '소속 없음', m.name, m.duty, m.note, m.active ? 'Y' : 'N', ...months.map(ym => { const as = memberAsg(m.id, ym); if (as.length) return as.map(a => asgName(a) + (a.status === '예정' ? '(예정)' : '')).join(' / '); const st = homeState(m, ym); return st === 'in' ? projById(m.home_project_id).name : st === 'out' || st === 'none' ? '미배정' : ''; })]);
     });
   });
   download(`인력운영_${v.start}.csv`, '﻿' + rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
