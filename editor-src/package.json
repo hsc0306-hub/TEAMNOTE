@@ -2,7 +2,9 @@
   "name": "teamnote-editor-bundle",
   "private": true,
   "description": "TEAMNOTE 편집기(Tiptap) 번들 빌드용. 결과물은 ../vendor/tiptap.bundle.js",
-  "scripts": { "build": "esbuild entry.js --bundle --minify --format=iife --target=es2019 --outfile=../vendor/tiptap.bundle.js" },
+  "scripts": {
+    "build": "esbuild entry.js --bundle --minify --format=iife --target=es2019 --outfile=../vendor/tiptap.bundle.js"
+  },
   "devDependencies": {
     "esbuild": "^0.24.0",
     "@tiptap/core": "^2.11.0",
@@ -16,6 +18,7 @@
     "@tiptap/extension-link": "^2.11.0",
     "@tiptap/extension-placeholder": "^2.11.0",
     "@tiptap/extension-underline": "^2.11.0",
-    "@tiptap/extension-highlight": "^2.11.0"
+    "@tiptap/extension-highlight": "^2.11.0",
+    "@tiptap/extension-image": "^2.11.0"
   }
 }

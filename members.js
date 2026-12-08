@@ -43,6 +43,7 @@ function fmtDate(v) { return new Date(v).toLocaleString('ko-KR', { month: 'short
 
 async function openMembers() {
   if (!sb) return toast('구성원·초대는 Supabase에 연결된 클라우드 모드에서 쓸 수 있습니다.');
+  if (needDb()) return;
   const ws = workspaces.find(w => w.id === activeWs), my = ws?.role, manage = my === 'owner' || my === 'admin';
   openModal('<h3>구성원</h3><p>불러오는 중...</p>');
   const [mem, inv] = await Promise.all([

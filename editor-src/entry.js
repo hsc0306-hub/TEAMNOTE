@@ -10,4 +10,5 @@ import Link from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
 import Underline from '@tiptap/extension-underline';
 import Highlight from '@tiptap/extension-highlight';
-window.Tiptap = { Editor, StarterKit, TaskList, TaskItem, Table, TableRow, TableCell, TableHeader, Link, Placeholder, Underline, Highlight };
+import Image from '@tiptap/extension-image';
+window.Tiptap = { Editor, StarterKit, TaskList, TaskItem, Table, TableRow, TableCell, TableHeader, Link, Placeholder, Underline, Highlight, Image };

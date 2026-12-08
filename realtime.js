@@ -31,6 +31,9 @@ function connectChannel(ws, filter) {
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'notes', filter }, p => applyRemote(p.new))
     // 삭제 이벤트는 필터를 쓸 수 없어 전체를 받되, 내 목록에 있는 문서만 처리
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'notes' }, p => removeRemote(p.old && p.old.id))
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('INSERT', p.new))
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('UPDATE', p.new))
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'note_comments' }, p => onCommentChange('DELETE', p.old))
     .on('presence', { event: 'sync' }, () => { presenceState = rtChannel ? rtChannel.presenceState() : {}; renderPresence(); })
     .subscribe(status => {
       if (status !== 'SUBSCRIBED') return;

@@ -1,4 +1,4 @@
--- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.4 누적)
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.5 누적)
 -- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
 -- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
 
@@ -174,3 +174,150 @@ do $$ begin
     alter publication supabase_realtime add table public.notes;
   end if;
 end $$;
+
+-- 6) 문서 버전 기록 (v2.5)
+--    문서가 바뀔 때 바뀌기 전 내용을 보관. 같은 사람이 계속 고치면 10분에 한 번, 다른 사람이 고치면 바로 보관
+create table if not exists public.note_versions (
+  id uuid primary key default gen_random_uuid(),
+  note_id uuid not null references public.notes(id) on delete cascade,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  title text not null default '',
+  body text not null default '',
+  folder text not null default '',
+  edited_by uuid references auth.users(id) on delete set null,
+  edited_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists note_versions_note_idx on public.note_versions(note_id, created_at desc);
+alter table public.note_versions enable row level security;
+drop policy if exists "versions_select_readers" on public.note_versions;
+create policy "versions_select_readers" on public.note_versions for select to authenticated
+  using (exists (select 1 from public.notes n where n.id = note_id));
+
+create or replace function public.snapshot_note_version()
+returns trigger language plpgsql security definer set search_path=public
+as $$ declare last_at timestamptz; begin
+  if new.title is not distinct from old.title and new.body is not distinct from old.body and new.folder is not distinct from old.folder then
+    return new;
+  end if;
+  select v.created_at into last_at from public.note_versions v
+    where v.note_id = old.id order by v.created_at desc limit 1;
+  -- 처음이거나, 마지막 보관 후 10분이 지났거나, 지금 고치는 사람이 직전 작성자와 다르면 보관
+  if last_at is null or last_at < now() - interval '10 minutes' or new.updated_by is distinct from old.updated_by then
+    insert into public.note_versions(note_id, workspace_id, title, body, folder, edited_by, edited_at)
+      values (old.id, old.workspace_id, old.title, old.body, old.folder, old.updated_by, old.updated_at);
+    -- 문서당 최근 200개만 보관
+    delete from public.note_versions where id in (
+      select v.id from public.note_versions v where v.note_id = old.id order by v.created_at desc offset 200);
+  end if;
+  return new;
+end $$;
+drop trigger if exists notes_snapshot_version on public.notes;
+create trigger notes_snapshot_version after update on public.notes
+  for each row execute function public.snapshot_note_version();
+
+-- 예전 버전으로 되돌리기 (되돌리기 직전 내용도 기록에 남김)
+create or replace function public.restore_note_version(version_id uuid)
+returns setof public.notes language plpgsql security definer set search_path=public
+as $$ declare v public.note_versions%rowtype; n public.notes%rowtype; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  select * into v from public.note_versions where id = version_id;
+  if not found then raise exception '버전을 찾을 수 없습니다.'; end if;
+  select * into n from public.notes where id = v.note_id for update;
+  if coalesce(public.workspace_role(n.workspace_id), '') not in ('owner','admin','member')
+     or not (n.is_shared or n.owner_id = auth.uid()) then
+    raise exception '이 문서를 되돌릴 권한이 없습니다.';
+  end if;
+  insert into public.note_versions(note_id, workspace_id, title, body, folder, edited_by, edited_at)
+    values (n.id, n.workspace_id, n.title, n.body, n.folder, n.updated_by, n.updated_at);
+  return query update public.notes set title = v.title, body = v.body, folder = v.folder
+    where id = n.id returning *;
+end $$;
+revoke all on function public.restore_note_version(uuid) from public;
+grant execute on function public.restore_note_version(uuid) to authenticated;
+
+-- 7) 댓글 (v2.5): 문서를 볼 수 있는 구성원은 누구나 댓글·해결 가능, 내용 수정은 작성자만, 삭제는 작성자나 관리자
+create table if not exists public.note_comments (
+  id uuid primary key default gen_random_uuid(),
+  note_id uuid not null references public.notes(id) on delete cascade,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  author_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  body text not null check (char_length(body) between 1 and 4000),
+  quote text check (quote is null or char_length(quote) <= 500),
+  resolved boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index if not exists note_comments_note_idx on public.note_comments(note_id, created_at);
+create index if not exists note_comments_ws_idx on public.note_comments(workspace_id);
+alter table public.note_comments enable row level security;
+drop policy if exists "comments_select_readers" on public.note_comments;
+create policy "comments_select_readers" on public.note_comments for select to authenticated
+  using (exists (select 1 from public.notes n where n.id = note_id));
+drop policy if exists "comments_insert_readers" on public.note_comments;
+create policy "comments_insert_readers" on public.note_comments for insert to authenticated
+  with check (author_id = auth.uid() and resolved = false
+    and exists (select 1 from public.notes n where n.id = note_id and n.workspace_id = note_comments.workspace_id));
+drop policy if exists "comments_update_readers" on public.note_comments;
+create policy "comments_update_readers" on public.note_comments for update to authenticated
+  using (exists (select 1 from public.notes n where n.id = note_id))
+  with check (exists (select 1 from public.notes n where n.id = note_id));
+drop policy if exists "comments_delete_author_admin" on public.note_comments;
+create policy "comments_delete_author_admin" on public.note_comments for delete to authenticated
+  using (author_id = auth.uid() or public.workspace_role(workspace_id) in ('owner','admin'));
+
+create or replace function public.guard_comment_update()
+returns trigger language plpgsql set search_path=public
+as $$ begin
+  if new.note_id <> old.note_id or new.workspace_id <> old.workspace_id or new.author_id <> old.author_id
+     or new.created_at <> old.created_at or new.quote is distinct from old.quote then
+    raise exception '댓글의 작성 정보는 바꿀 수 없습니다.';
+  end if;
+  if new.body <> old.body and auth.uid() is not null and old.author_id <> auth.uid() then
+    raise exception '댓글 내용은 작성자만 고칠 수 있습니다.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists comments_guard_update on public.note_comments;
+create trigger comments_guard_update before update on public.note_comments
+  for each row execute function public.guard_comment_update();
+
+-- 8) 사진·파일 첨부 (v2.5): 비공개 저장소, 경로는 워크스페이스id/문서id/파일
+--    문서를 볼 수 있으면 열람, 편집 권한(소유자·관리자·편집자)이 있으면 올리기·삭제
+create or replace function public.try_uuid(t text)
+returns uuid language plpgsql immutable
+as $$ begin return t::uuid; exception when others then return null; end $$;
+
+insert into storage.buckets (id, name, public, file_size_limit)
+  values ('attachments', 'attachments', false, 20971520)
+  on conflict (id) do nothing;
+
+drop policy if exists "teamnote_attach_select" on storage.objects;
+create policy "teamnote_attach_select" on storage.objects for select to authenticated
+  using (bucket_id = 'attachments'
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+drop policy if exists "teamnote_attach_insert" on storage.objects;
+create policy "teamnote_attach_insert" on storage.objects for insert to authenticated
+  with check (bucket_id = 'attachments'
+    and public.workspace_role(public.try_uuid((storage.foldername(name))[1])) in ('owner','admin','member')
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+drop policy if exists "teamnote_attach_delete" on storage.objects;
+create policy "teamnote_attach_delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'attachments'
+    and public.workspace_role(public.try_uuid((storage.foldername(name))[1])) in ('owner','admin','member')
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+
+-- 댓글도 실시간으로 전달
+do $$ begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'note_comments') then
+    alter publication supabase_realtime add table public.note_comments;
+  end if;
+end $$;
+
+-- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
+create or replace function public.teamnote_schema_version()
+returns int language sql immutable as $$ select 5 $$;
+grant execute on function public.teamnote_schema_version() to anon, authenticated;

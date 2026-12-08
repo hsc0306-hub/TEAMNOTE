@@ -36,6 +36,7 @@ const TOOLS = [
   { id: 'code', label: '코드', title: '코드 블록', run: e => e.chain().focus().toggleCodeBlock().run(), on: e => e.isActive('codeBlock') },
   { id: 'table', label: '표', title: '표 넣기', run: e => e.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(), on: () => false },
   { id: 'hr', label: '구분선', title: '구분선', run: e => e.chain().focus().setHorizontalRule().run(), on: () => false },
+  { id: 'file', label: '첨부', title: '사진·파일 첨부 (붙여넣기·끌어놓기도 가능)', run: () => pickFiles(), on: () => false },
   { sep: true },
   { id: 'undo', label: '↶', title: '되돌리기 (Ctrl+Z)', run: e => e.chain().focus().undo().run(), on: () => false },
   { id: 'redo', label: '↷', title: '다시 실행 (Ctrl+Shift+Z)', run: e => e.chain().focus().redo().run(), on: () => false },
@@ -59,6 +60,7 @@ const SLASH_ITEMS = [
   { label: '코드 블록', hint: '코드 붙여넣기', keys: 'code 코드', run: e => e.chain().focus().toggleCodeBlock().run() },
   { label: '표', hint: '3×3 표', keys: 'table 표 테이블', run: e => e.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run() },
   { label: '구분선', hint: '가로줄', keys: 'hr divider line 구분선 줄', run: e => e.chain().focus().setHorizontalRule().run() },
+  { label: '사진·파일', hint: '첨부하기', keys: 'image file photo 사진 파일 첨부 이미지', run: () => pickFiles() },
 ];
 
 function setLink(e) {
@@ -134,6 +136,32 @@ function slashKey(ev) {
   return false;
 }
 
+// 편집기와 버전 미리보기가 함께 쓰는 확장 목록
+function buildExtensions(placeholder) {
+  const T = window.Tiptap;
+  // 비공개 저장소 사진은 sb://경로로 저장하고, 보여줄 때만 임시 주소로 바꿈
+  const PrivateImage = T.Image.extend({
+    addNodeView() {
+      return ({ node }) => {
+        const img = document.createElement('img');
+        img.alt = node.attrs.alt || '';
+        setImgSrc(img, node.attrs.src);
+        return { dom: img, update: nn => { if (nn.type.name !== 'image') return false; if (nn.attrs.src !== node.attrs.src) setImgSrc(img, nn.attrs.src); node = nn; return true; } };
+      };
+    },
+  }).configure({ allowBase64: false });
+  const list = [
+    T.StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
+    T.Underline, T.Highlight,
+    T.Link.configure({ openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } }),
+    T.TaskList, T.TaskItem.configure({ nested: true }),
+    T.Table.configure({ resizable: false }), T.TableRow, T.TableHeader, T.TableCell,
+    PrivateImage,
+  ];
+  if (placeholder) list.push(T.Placeholder.configure({ placeholder }));
+  return list;
+}
+
 function destroyEditor() { hideSlash(); if (ed) { ed.destroy(); ed = null; } }
 function mountEditor(note, editable) {
   destroyEditor();
@@ -147,16 +175,21 @@ function mountEditor(note, editable) {
     element: host,
     editable,
     content: toEditorHTML(note.body),
-    extensions: [
-      T.StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
-      T.Underline, T.Highlight,
-      T.Link.configure({ openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } }),
-      T.TaskList, T.TaskItem.configure({ nested: true }),
-      T.Table.configure({ resizable: false }), T.TableRow, T.TableHeader, T.TableCell,
-      T.Placeholder.configure({ placeholder: '내용을 입력하거나 / 를 눌러 제목·체크리스트·표를 넣어보세요' }),
-    ],
+    extensions: buildExtensions('내용을 입력하거나 / 를 눌러 제목·체크리스트·표를 넣어보세요'),
     editorProps: {
       handleKeyDown: (view, ev) => slashKey(ev),
+      // 사진·파일을 붙여넣거나 끌어놓으면 바로 첨부
+      handlePaste: (view, ev) => {
+        const files = [...(ev.clipboardData?.files || [])];
+        if (!files.length || !view.editable) return false;
+        uploadFiles(files); return true;
+      },
+      handleDrop: (view, ev, slice, moved) => {
+        const files = [...(ev.dataTransfer?.files || [])];
+        if (moved || !files.length || !view.editable) return false;
+        const p = view.posAtCoords({ left: ev.clientX, top: ev.clientY });
+        uploadFiles(files, p ? p.pos : null); return true;
+      },
       handleClick: (view, pos, ev) => {
         const a = ev.target.closest && ev.target.closest('a[href]');
         if (a && (ev.ctrlKey || ev.metaKey || !ed.isEditable)) { window.open(a.href, '_blank', 'noopener'); return true; }
