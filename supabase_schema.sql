@@ -1,0 +1,91 @@
+-- TEAMNOTE v2: multi-workspace schema
+-- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
+create extension if not exists pgcrypto;
+
+create table if not exists public.workspaces (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (char_length(name) between 1 and 100),
+  description text not null default '',
+  created_by uuid not null references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+create table if not exists public.workspace_members (
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  role text not null default 'member' check (role in ('owner','admin','member','viewer')),
+  joined_at timestamptz not null default now(),
+  primary key(workspace_id,user_id)
+);
+create table if not exists public.notes (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  title text not null default '새 문서', body text not null default '',
+  folder text not null default '업무', is_starred boolean not null default false,
+  is_shared boolean not null default true,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+create index if not exists notes_ws_updated_idx on public.notes(workspace_id,updated_at desc);
+create index if not exists members_user_idx on public.workspace_members(user_id);
+
+-- SECURITY DEFINER helper functions avoid recursive RLS lookups on membership table.
+create or replace function public.is_workspace_member(target_workspace uuid)
+returns boolean language sql stable security definer set search_path=public
+as $$ select exists(select 1 from public.workspace_members where workspace_id=target_workspace and user_id=auth.uid()) $$;
+create or replace function public.workspace_role(target_workspace uuid)
+returns text language sql stable security definer set search_path=public
+as $$ select role from public.workspace_members where workspace_id=target_workspace and user_id=auth.uid() limit 1 $$;
+revoke all on function public.is_workspace_member(uuid) from public;
+revoke all on function public.workspace_role(uuid) from public;
+grant execute on function public.is_workspace_member(uuid) to authenticated;
+grant execute on function public.workspace_role(uuid) to authenticated;
+
+-- Create a workspace and make the caller its owner in one transaction.
+create or replace function public.create_workspace(workspace_name text, workspace_description text default '')
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare new_id uuid; begin
+  if auth.uid() is null then raise exception 'Authentication required'; end if;
+  if workspace_name is null or length(trim(workspace_name))=0 then raise exception 'Workspace name is required'; end if;
+  insert into public.workspaces(name,description,created_by) values(trim(workspace_name),coalesce(workspace_description,''),auth.uid()) returning id into new_id;
+  insert into public.workspace_members(workspace_id,user_id,role) values(new_id,auth.uid(),'owner');
+  return new_id;
+end $$;
+revoke all on function public.create_workspace(text,text) from public;
+grant execute on function public.create_workspace(text,text) to authenticated;
+
+alter table public.workspaces enable row level security;
+alter table public.workspace_members enable row level security;
+alter table public.notes enable row level security;
+
+drop policy if exists "workspace_select_members" on public.workspaces;
+create policy "workspace_select_members" on public.workspaces for select to authenticated using (public.is_workspace_member(id));
+drop policy if exists "workspace_update_admins" on public.workspaces;
+create policy "workspace_update_admins" on public.workspaces for update to authenticated using (public.workspace_role(id) in ('owner','admin')) with check (public.workspace_role(id) in ('owner','admin'));
+
+drop policy if exists "members_select_memberships" on public.workspace_members;
+create policy "members_select_memberships" on public.workspace_members for select to authenticated using (public.is_workspace_member(workspace_id));
+drop policy if exists "admins_insert_members" on public.workspace_members;
+create policy "admins_insert_members" on public.workspace_members for insert to authenticated with check (public.workspace_role(workspace_id) in ('owner','admin'));
+drop policy if exists "admins_delete_members" on public.workspace_members;
+create policy "admins_delete_members" on public.workspace_members for delete to authenticated using (public.workspace_role(workspace_id) in ('owner','admin') and role <> 'owner');
+
+drop policy if exists "members_read_shared_notes" on public.notes;
+create policy "members_read_shared_notes" on public.notes for select to authenticated using (
+  public.is_workspace_member(workspace_id) and (is_shared=true or owner_id=auth.uid())
+);
+drop policy if exists "members_create_notes" on public.notes;
+create policy "members_create_notes" on public.notes for insert to authenticated with check (
+  owner_id=auth.uid() and public.workspace_role(workspace_id) in ('owner','admin','member')
+);
+drop policy if exists "members_update_notes" on public.notes;
+create policy "members_update_notes" on public.notes for update to authenticated using (
+  public.workspace_role(workspace_id) in ('owner','admin','member') and (owner_id=auth.uid() or is_shared=true)
+) with check (
+  public.workspace_role(workspace_id) in ('owner','admin','member') and (owner_id=auth.uid() or is_shared=true)
+);
+drop policy if exists "members_delete_own_notes" on public.notes;
+create policy "members_delete_own_notes" on public.notes for delete to authenticated using (
+  owner_id=auth.uid() or public.workspace_role(workspace_id) in ('owner','admin')
+);
+
+-- 초대 기능은 다음 버전에서 초대 토큰/만료/수락 절차를 별도로 추가하세요.
