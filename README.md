@@ -1,8 +1,9 @@
-# TEAMNOTE v2.6 — 멀티 워크스페이스
+# TEAMNOTE v2.7 — 멀티 워크스페이스
 
 ## 데이터베이스 업데이트 방법
 - **새 Supabase 프로젝트**: SQL Editor에서 `supabase_schema.sql` 하나만 실행
-- **이미 쓰고 있는 프로젝트**: 새 버전이 나올 때마다 `supabase_update.sql` 전체를 실행 (v2.1~v2.6 누적, 여러 번 실행해도 안전)
+- **이미 쓰고 있는 프로젝트**: 새 버전이 나올 때마다 `supabase_update.sql` 전체를 실행 (v2.1~v2.7 누적, 여러 번 실행해도 안전)
+- v2.7: Supabase가 2026-10-30부터 새 테이블을 앱(Data API)에 자동으로 열지 않아 `permission denied for table ...` 오류가 나던 문제를 테이블 권한(GRANT) 추가로 해결. 업데이트 SQL을 다시 실행하세요.
 - 업데이트가 필요하면 앱 화면 위쪽에 실행 방법이 안내됩니다.
 
 ## v2.6에서 바뀐 점 — 인력운영

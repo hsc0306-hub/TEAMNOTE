@@ -1,4 +1,4 @@
--- TEAMNOTE v2.6: multi-workspace schema
+-- TEAMNOTE v2.7: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -481,7 +481,17 @@ do $$ declare t text; begin
   end loop;
 end $$;
 
+-- 10) Data API 접근 권한 (v2.7)
+--     Supabase는 2026-10-30부터 기존 프로젝트에서도 새로 만든 테이블을 앱(Data API)에 자동으로 열어주지 않음.
+--     로그인한 사용자(authenticated)에게만 테이블을 열고, 실제로 무엇을 보고 고칠 수 있는지는 위의 RLS 정책이 정함.
+grant select, insert, update, delete on table
+  public.workspaces, public.workspace_members, public.notes, public.note_stars, public.workspace_invites,
+  public.note_comments, public.staff_projects, public.staff_members, public.staff_assignments
+  to authenticated;
+grant select on table public.note_versions to authenticated;  -- 버전은 자동 보관·되돌리기 함수로만 추가
+grant execute on function public.try_uuid(text) to authenticated;  -- 첨부 저장소 권한 검사에 사용
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 6 $$;
+returns int language sql immutable as $$ select 7 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;
