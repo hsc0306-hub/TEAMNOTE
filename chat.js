@@ -52,11 +52,15 @@ async function loadRooms() {
     sb.from('chat_rooms').select('*').eq('workspace_id', activeWs),
     sb.from('chat_room_members').select('*'),
   ]);
+  const order = { workspace: 0, group: 1, dm: 2 };
   chatRooms = (rooms || []).map(r => {
-    if (r.kind === 'workspace') return { ...r, name: '전체 대화방' };
-    const other = (mems || []).find(m => m.room_id === r.id && m.user_id !== user.id)?.user_id;
-    return { ...r, other, name: memberNames[other] || '알 수 없는 구성원' };
-  }).sort((a, b) => (a.kind === 'workspace' ? -1 : b.kind === 'workspace' ? 1 : a.name.localeCompare(b.name, 'ko')));
+    const members = (mems || []).filter(m => m.room_id === r.id).map(m => m.user_id);
+    if (r.kind === 'workspace') return { ...r, members: Object.keys(memberNames), name: '전체 대화방' };
+    if (r.kind === 'group') return { ...r, members, name: r.name || '그룹 대화' };
+    const other = members.find(id => id !== user.id);
+    return { ...r, members, other, name: memberNames[other] || '알 수 없는 구성원' };
+  }).filter(r => r.kind === 'workspace' || r.members.includes(user.id))   // 내가 참여한 1:1·그룹만
+    .sort((a, b) => (order[a.kind] - order[b.kind]) || a.name.localeCompare(b.name, 'ko'));
   if (!chatRooms.some(r => r.id === wsRoom)) chatRooms.unshift({ id: wsRoom, kind: 'workspace', workspace_id: activeWs, name: '전체 대화방' });
   await loadChatUnread();
 }
@@ -83,10 +87,10 @@ function renderChat() {
     <aside class="chat-rooms" aria-label="대화방 목록">
       <div class="chat-rooms-head"><h2>채팅</h2><p class="muted">${esc(wsName)}</p></div>
       <div id="chatRoomList"></div>
-      <button class="secondary chat-newdm" id="chatNewDm">+ 새 1:1 대화</button>
+      <button class="secondary chat-newdm" id="chatNewDm">+ 새 대화</button>
     </aside>
     <section class="chat-main" aria-label="대화">
-      <header class="chat-head"><button class="ghost chat-back" id="chatBack" aria-label="대화방 목록으로">← 목록</button><div><h3 id="chatTitle"></h3><small id="chatSub" class="muted"></small></div></header>
+      <header class="chat-head"><button class="ghost chat-back" id="chatBack" aria-label="대화방 목록으로">← 목록</button><div class="chat-head-text"><h3 id="chatTitle"></h3><small id="chatSub" class="muted"></small></div><button class="secondary" id="chatPeople" hidden>참여자</button></header>
       <div class="chat-msgs" id="chatMsgs" role="log" aria-live="polite" tabindex="0"></div>
       <div class="chat-compose">
         <div class="chat-pending" id="chatPending"></div>
@@ -100,7 +104,8 @@ function renderChat() {
       </div>
     </section></div>`;
   renderRoomList();
-  $('chatNewDm').onclick = openNewDm;
+  $('chatNewDm').onclick = openNewChat;
+  $('chatPeople').onclick = openRoomPeople;
   $('chatBack').onclick = () => { $('chatWrap').classList.remove('room-open'); };
   $('chatAttach').onclick = pickChatFiles;
   $('chatSend').onclick = sendChat;
@@ -120,25 +125,86 @@ function renderRoomList() {
     const u = chatUnread[r.id] || {}, n = u.unread || 0;
     return `<button class="chat-room ${r.id === chatRoomId ? 'on' : ''}" data-room="${esc(r.id)}">
       <span class="chat-room-icon ${r.kind}" aria-hidden="true">${r.kind === 'workspace' ? '#' : esc((r.name || '?').slice(0, 1))}</span>
-      <span class="chat-room-name">${esc(r.name)}</span>${n ? `<span class="nav-badge ${u.mentions ? 'mention' : ''}" aria-label="안 읽은 메시지 ${n}개">${n > 99 ? '99+' : n}</span>` : ''}</button>`;
+      <span class="chat-room-name">${esc(r.name)}${r.kind === 'group' ? ` <small class="chat-room-count" aria-label="참여자 ${r.members.length}명">${r.members.length}</small>` : ''}</span>${n ? `<span class="nav-badge ${u.mentions ? 'mention' : ''}" aria-label="안 읽은 메시지 ${n}개">${n > 99 ? '99+' : n}</span>` : ''}</button>`;
   };
   const ws = chatRooms.filter(r => r.kind === 'workspace'), dms = chatRooms.filter(r => r.kind === 'dm');
-  list.innerHTML = ws.map(item).join('') + `<h4>1:1 대화</h4>` + (dms.length ? dms.map(item).join('') : '<p class="muted" style="padding:0 10px">아직 1:1 대화가 없습니다.</p>');
+  const groups = chatRooms.filter(r => r.kind === 'group');
+  list.innerHTML = ws.map(item).join('')
+    + `<h4>그룹 대화</h4>` + (groups.length ? groups.map(item).join('') : '<p class="muted chat-none">아직 그룹 대화가 없습니다.</p>')
+    + `<h4>1:1 대화</h4>` + (dms.length ? dms.map(item).join('') : '<p class="muted chat-none">아직 1:1 대화가 없습니다.</p>');
   list.querySelectorAll('[data-room]').forEach(b => b.onclick = () => openRoom(b.dataset.room));
 }
-async function openNewDm() {
-  const ids = Object.keys(memberNames).filter(id => id !== user.id);
-  openModal(`<h3>새 1:1 대화</h3><p>이 워크스페이스 구성원과 둘만 보는 대화를 시작합니다. 다른 사람(소유자·관리자 포함)은 볼 수 없어요.</p>
-    ${ids.length ? ids.map(id => `<button class="io-item" data-dm="${esc(id)}"><b>${esc(memberNames[id])}</b></button>`).join('') : '<p class="muted">대화할 다른 구성원이 없습니다. 구성원 · 초대에서 먼저 초대하세요.</p>'}
-    <div class="modal-actions"><button class="secondary" id="dmClose">닫기</button></div>`);
-  $('dmClose').onclick = closeModal;
-  document.querySelectorAll('[data-dm]').forEach(b => b.onclick = async () => {
-    const { data, error } = await sb.rpc('get_dm_room', { target_workspace: activeWs, other_user: b.dataset.dm });
-    if (error) return toast('대화를 열 수 없습니다: ' + error.message);
-    closeModal();
-    if (!chatRooms.some(r => r.id === data)) await loadRooms();
-    renderRoomList(); openRoom(data);
+async function openNewChat() {
+  const ids = Object.keys(memberNames).filter(id => id !== user.id).sort((x, y) => memberNames[x].localeCompare(memberNames[y], 'ko'));
+  openModal(`<h3>새 대화</h3><p>한 명을 고르면 1:1 대화, 두 명 이상 고르면 그룹 대화가 만들어집니다. 참여자만 볼 수 있어요.</p>
+    ${ids.length ? `<div class="pick-list" role="group" aria-label="대화 상대">${ids.map(id => `<label class="pick"><input type="checkbox" value="${esc(id)}"> ${esc(memberNames[id])}</label>`).join('')}</div>
+    <label id="grpNameWrap" hidden>그룹 대화 이름<input id="grpName" maxlength="50" autocomplete="off"></label>` : '<p class="muted">대화할 다른 구성원이 없습니다. 구성원 · 초대에서 먼저 초대하세요.</p>'}
+    <div class="modal-actions"><button class="secondary" id="ncClose">닫기</button>${ids.length ? '<button id="ncGo" disabled>대화 시작</button>' : ''}</div>`);
+  $('ncClose').onclick = closeModal;
+  if (!ids.length) return;
+  const picked = () => [...document.querySelectorAll('.pick input:checked')].map(i => i.value);
+  let nameTouched = false;
+  $('grpName').oninput = () => { nameTouched = true; };
+  document.querySelectorAll('.pick input').forEach(i => i.onchange = () => {
+    const p = picked();
+    $('ncGo').disabled = !p.length;
+    $('ncGo').textContent = p.length > 1 ? `그룹 대화 시작 (${p.length + 1}명)` : '1:1 대화 시작';
+    $('grpNameWrap').hidden = p.length < 2;
+    if (!nameTouched) $('grpName').value = [myName(), ...p.map(id => memberNames[id])].join(', ').slice(0, 50);
   });
+  $('ncGo').onclick = async () => {
+    const p = picked(); if (!p.length) return;
+    $('ncGo').disabled = true;
+    let res;
+    if (p.length === 1) res = await sb.rpc('get_dm_room', { target_workspace: activeWs, other_user: p[0] });
+    else {
+      const name = $('grpName').value.trim();
+      if (!name) { $('ncGo').disabled = false; return toast('그룹 대화 이름을 입력하세요.'); }
+      res = await sb.rpc('create_group_room', { target_workspace: activeWs, room_name: name, member_ids: p });
+    }
+    if (res.error) { $('ncGo').disabled = false; return toast('대화를 열 수 없습니다: ' + res.error.message); }
+    closeModal();
+    await loadRooms(); renderRoomList(); openRoom(res.data);
+  };
+}
+// 참여자 보기 · 초대 · 이름 변경 · 나가기 (그룹), 1:1은 상대 보기
+function openRoomPeople() {
+  const r = chatRooms.find(x => x.id === chatRoomId); if (!r || r.kind === 'workspace') return;
+  const others = Object.keys(memberNames).filter(id => !r.members.includes(id)).sort((x, y) => memberNames[x].localeCompare(memberNames[y], 'ko'));
+  const list = r.members.map(id => `<li>${esc(id === user.id ? myName() + ' (나)' : (memberNames[id] || '워크스페이스를 나간 구성원'))}</li>`).join('');
+  openModal(r.kind === 'dm' ? `<h3>1:1 대화</h3><p>${esc(r.name)}님과 둘만 보는 대화입니다.</p><ul class="del-list">${list}</ul><div class="modal-actions"><button class="secondary" id="rpClose">닫기</button></div>` : `
+    <h3>${esc(r.name)}</h3>
+    <label>대화방 이름<input id="rpName" value="${esc(r.name)}" maxlength="50" autocomplete="off"></label>
+    <div class="modal-actions" style="margin-top:0"><button class="secondary" id="rpRename">이름 저장</button></div>
+    <h4>참여자 ${r.members.length}명</h4><ul class="del-list">${list}</ul>
+    ${others.length ? `<h4>참여자 초대</h4><div class="pick-list">${others.map(id => `<label class="pick"><input type="checkbox" value="${esc(id)}"> ${esc(memberNames[id])}</label>`).join('')}</div><div class="modal-actions" style="margin-top:6px"><button id="rpAdd" disabled>초대하기</button></div><p class="muted">새로 들어온 사람도 이전 대화를 볼 수 있어요.</p>` : ''}
+    <div class="modal-actions"><button class="ghost danger" id="rpLeave" style="margin-right:auto">대화방 나가기</button><button class="secondary" id="rpClose">닫기</button></div>`);
+  $('modal').classList.add('wide');
+  $('rpClose').onclick = closeModal;
+  if (r.kind === 'dm') return;
+  const picked = () => [...document.querySelectorAll('.pick input:checked')].map(i => i.value);
+  document.querySelectorAll('.pick input').forEach(i => i.onchange = () => { $('rpAdd').disabled = !picked().length; });
+  $('rpRename').onclick = async () => {
+    const name = $('rpName').value.trim(); if (!name) return toast('이름을 입력하세요.');
+    const { error } = await sb.rpc('rename_group_room', { target_room: r.id, room_name: name });
+    if (error) return toast('바꾸지 못했습니다: ' + error.message);
+    r.name = name; closeModal(); renderRoomList(); $('chatTitle').textContent = name; toast('대화방 이름을 바꿨습니다.');
+  };
+  if ($('rpAdd')) $('rpAdd').onclick = async () => {
+    const p = picked(); if (!p.length) return;
+    const { error } = await sb.rpc('add_group_members', { target_room: r.id, member_ids: p });
+    if (error) return toast('초대하지 못했습니다: ' + error.message);
+    closeModal(); await loadRooms(); renderRoomList(); openRoom(r.id);
+    toast(`${p.map(id => memberNames[id]).join(', ')}님을 초대했습니다.`);
+  };
+  $('rpLeave').onclick = async () => {
+    if (!confirm(`${r.name} 대화방에서 나갈까요? 다시 들어오려면 다른 참여자가 초대해야 합니다.${r.members.length <= 1 ? ' 마지막 참여자라서 대화 내용도 모두 삭제됩니다.' : ''}`)) return;
+    const { error } = await sb.rpc('leave_group_room', { target_room: r.id });
+    if (error) return toast('나가지 못했습니다: ' + error.message);
+    closeModal(); chatRoomId = null; await loadRooms(); renderChat();
+    const w = chatRooms.find(x => x.kind === 'workspace'); if (w) openRoom(w.id);
+    toast('대화방에서 나왔습니다.');
+  };
 }
 
 /* ---------- 메시지 ---------- */
@@ -147,7 +213,9 @@ async function openRoom(id) {
   chatRoomId = id; chatMsgs = []; chatRefs = []; chatPending = [];
   $('chatWrap')?.classList.add('room-open');
   $('chatTitle').textContent = r.kind === 'workspace' ? '# 전체 대화방' : r.name;
-  $('chatSub').textContent = r.kind === 'workspace' ? `구성원 ${Object.keys(memberNames).length}명 모두` : '둘만 보는 1:1 대화';
+  const names = r.members.filter(id => id !== user.id).map(id => memberNames[id] || '?');
+  $('chatSub').textContent = r.kind === 'workspace' ? `구성원 ${Object.keys(memberNames).length}명 모두` : r.kind === 'dm' ? '둘만 보는 1:1 대화' : `참여자 ${r.members.length}명 · 나, ${names.slice(0, 5).join(', ')}${names.length > 5 ? ' 외 ' + (names.length - 5) + '명' : ''}`;
+  $('chatPeople').hidden = r.kind === 'workspace';
   $('chatInput').value = ''; autoGrow($('chatInput')); renderPending();
   renderRoomList();
   $('chatMsgs').innerHTML = '<p class="muted" style="padding:16px">불러오는 중...</p>';
@@ -217,7 +285,7 @@ function renderMsgs(toBottom) {
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
   const myRole = workspaces.find(w => w.id === activeWs)?.role, admin = myRole === 'owner' || myRole === 'admin';
   const room = chatRooms.find(r => r.id === chatRoomId);
-  let html = chatHasMore ? '<button class="ghost chat-more" id="chatMore">이전 메시지 더 보기</button>' : `<p class="chat-start muted">${room?.kind === 'dm' ? esc(room.name) + '님과의 1:1 대화를 시작했습니다.' : '전체 대화방의 시작입니다. 모든 구성원이 함께 봅니다.'}</p>`;
+  let html = chatHasMore ? '<button class="ghost chat-more" id="chatMore">이전 메시지 더 보기</button>' : `<p class="chat-start muted">${room?.kind === 'dm' ? esc(room.name) + '님과의 1:1 대화를 시작했습니다.' : room?.kind === 'group' ? esc(room.name) + ' 그룹 대화의 시작입니다. 참여자만 볼 수 있어요.' : '전체 대화방의 시작입니다. 모든 구성원이 함께 봅니다.'}</p>`;
   let prevDay = '', prev = null;
   chatMsgs.forEach(m => {
     const d = dayKey(m.created_at);
@@ -312,7 +380,8 @@ function updateAc() {
   if (!m) return hideAc();
   const q = m[2].toLowerCase(), kind = m[1];
   let items;
-  if (kind === '@') items = Object.entries(memberNames).filter(([id, n]) => id !== user.id && n.toLowerCase().includes(q)).map(([id, n]) => ({ label: n, text: '@' + n, token: `<@${id}>`, hint: '멘션' }));
+  const roomMembers = chatRooms.find(r => r.id === chatRoomId)?.members;
+  if (kind === '@') items = Object.entries(memberNames).filter(([id, n]) => id !== user.id && (!roomMembers || roomMembers.includes(id)) && n.toLowerCase().includes(q)).map(([id, n]) => ({ label: n, text: '@' + n, token: `<@${id}>`, hint: '멘션' }));
   else items = notes.filter(n => n.workspace_id === activeWs && (n.title || '제목 없음').toLowerCase().includes(q)).slice(0, 30).map(n => ({ label: n.title || '제목 없음', text: '#' + (n.title || '제목 없음'), token: `<#${n.id}>`, hint: n.folder || '문서' }));
   items = items.slice(0, 8);
   if (!items.length) return hideAc();
@@ -387,7 +456,8 @@ function onChatMessage(type, row) {
   const isDm = (known?.kind || chatRoomKinds[row.room_id] || 'dm') === 'dm';
   if ((row.mentions || []).includes(user.id) || isDm) {
     const refs = [], preview = tokensToText(row.body || '', refs).slice(0, 40) || '사진·파일';
-    toast(`${memberNames[row.author_id] || '구성원'}${isDm ? ' (1:1)' : ' (멘션)'}: ${preview}`);
+    const where = isDm ? '1:1' : (known?.kind === 'group' || chatRoomKinds[row.room_id] === 'group') ? (known?.name || '그룹') + ' · 멘션' : '멘션';
+    toast(`${memberNames[row.author_id] || '구성원'} (${where}): ${preview}`);
   }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && chatMode && chatRoomId) markRead(); });

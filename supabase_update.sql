@@ -1,4 +1,4 @@
--- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.9 누적)
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.10 누적)
 -- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
 -- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
 
@@ -294,20 +294,20 @@ insert into storage.buckets (id, name, public, file_size_limit)
 drop policy if exists "teamnote_attach_select" on storage.objects;
 create policy "teamnote_attach_select" on storage.objects for select to authenticated
   using (bucket_id = 'attachments'
-    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
-                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(objects.name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
 drop policy if exists "teamnote_attach_insert" on storage.objects;
 create policy "teamnote_attach_insert" on storage.objects for insert to authenticated
   with check (bucket_id = 'attachments'
-    and public.workspace_role(public.try_uuid((storage.foldername(name))[1])) in ('owner','admin','member')
-    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
-                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member')
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(objects.name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
 drop policy if exists "teamnote_attach_delete" on storage.objects;
 create policy "teamnote_attach_delete" on storage.objects for delete to authenticated
   using (bucket_id = 'attachments'
-    and public.workspace_role(public.try_uuid((storage.foldername(name))[1])) in ('owner','admin','member')
-    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(name))[2])
-                and n.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member')
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(objects.name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
 
 -- 댓글도 실시간으로 전달
 do $$ begin
@@ -611,19 +611,20 @@ returns uuid language sql immutable
 as $$ select case when (storage.foldername(object_name))[2] like 'chat-%'
   then public.try_uuid(substr((storage.foldername(object_name))[2], 6)) end $$;
 grant execute on function public.chat_file_room(text) to authenticated;
+-- 파일 경로는 objects.name 으로 명확히 (대화방 name 컬럼과 헷갈리지 않게)
 drop policy if exists "teamnote_chat_files_select" on storage.objects;
 create policy "teamnote_chat_files_select" on storage.objects for select to authenticated
-  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
-    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(name) and r.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(objects.name))
+    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(objects.name) and r.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
 drop policy if exists "teamnote_chat_files_insert" on storage.objects;
 create policy "teamnote_chat_files_insert" on storage.objects for insert to authenticated
-  with check (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
-    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(name) and r.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+  with check (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(objects.name))
+    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(objects.name) and r.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
 drop policy if exists "teamnote_chat_files_delete" on storage.objects;
 create policy "teamnote_chat_files_delete" on storage.objects for delete to authenticated
-  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
-    and exists (select 1 from public.chat_messages m where m.room_id = public.chat_file_room(name)
-      and m.attachments @> jsonb_build_array(jsonb_build_object('path', name))
+  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(objects.name))
+    and exists (select 1 from public.chat_messages m where m.room_id = public.chat_file_room(objects.name)
+      and m.attachments @> jsonb_build_array(jsonb_build_object('path', objects.name))
       and (m.author_id = auth.uid() or public.workspace_role(m.workspace_id) in ('owner','admin'))));
 
 do $$ begin
@@ -633,7 +634,75 @@ do $$ begin
   end if;
 end $$;
 
+-- 13) 그룹 대화 (v2.10): 여러 구성원이 함께하는 대화방. 참여자만 볼 수 있음
+alter table public.chat_rooms add column if not exists name text check (name is null or char_length(name) between 1 and 50);
+alter table public.chat_rooms add column if not exists created_by uuid references auth.users(id) on delete set null;
+alter table public.chat_rooms drop constraint if exists chat_rooms_kind_check;
+alter table public.chat_rooms add constraint chat_rooms_kind_check check (kind in ('workspace','dm','group'));
+alter table public.chat_rooms drop constraint if exists chat_rooms_group_name_check;
+alter table public.chat_rooms add constraint chat_rooms_group_name_check check (kind <> 'group' or name is not null);
+
+create or replace function public.create_group_room(target_workspace uuid, room_name text, member_ids uuid[])
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare rid uuid; ids uuid[]; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  if not public.is_workspace_member(target_workspace) then raise exception '워크스페이스 구성원이 아닙니다.'; end if;
+  room_name := btrim(coalesce(room_name, ''));
+  if char_length(room_name) not between 1 and 50 then raise exception '대화방 이름은 1~50자로 입력하세요.'; end if;
+  ids := array(select distinct x from unnest(coalesce(member_ids, '{}') || auth.uid()) x);
+  if array_length(ids, 1) < 3 then raise exception '그룹 대화는 나를 포함해 3명 이상이어야 합니다. 두 사람은 1:1 대화를 이용하세요.'; end if;
+  if array_length(ids, 1) > 100 then raise exception '그룹 대화는 100명까지 만들 수 있습니다.'; end if;
+  if exists (select 1 from unnest(ids) x where not exists (select 1 from public.workspace_members m where m.workspace_id = target_workspace and m.user_id = x)) then
+    raise exception '같은 워크스페이스 구성원만 초대할 수 있습니다.';
+  end if;
+  insert into public.chat_rooms(workspace_id, kind, name, created_by) values (target_workspace, 'group', room_name, auth.uid()) returning id into rid;
+  insert into public.chat_room_members(room_id, user_id) select rid, x from unnest(ids) x;
+  return rid;
+end $$;
+
+-- 그룹 참여자 추가 · 이름 변경 · 나가기 (그룹 참여자만)
+create or replace function public.add_group_members(target_room uuid, member_ids uuid[])
+returns void language plpgsql security definer set search_path=public
+as $$ declare ws uuid; begin
+  select workspace_id into ws from public.chat_rooms where id = target_room and kind = 'group';
+  if ws is null or not public.can_access_room(target_room) then raise exception '그룹 대화방 참여자만 초대할 수 있습니다.'; end if;
+  if exists (select 1 from unnest(coalesce(member_ids, '{}')) x where not exists (select 1 from public.workspace_members m where m.workspace_id = ws and m.user_id = x)) then
+    raise exception '같은 워크스페이스 구성원만 초대할 수 있습니다.';
+  end if;
+  insert into public.chat_room_members(room_id, user_id) select target_room, x from unnest(member_ids) x on conflict do nothing;
+  if (select count(*) from public.chat_room_members where room_id = target_room) > 100 then raise exception '그룹 대화는 100명까지입니다.'; end if;
+end $$;
+create or replace function public.rename_group_room(target_room uuid, room_name text)
+returns void language plpgsql security definer set search_path=public
+as $$ begin
+  if not exists (select 1 from public.chat_rooms where id = target_room and kind = 'group') or not public.can_access_room(target_room) then
+    raise exception '그룹 대화방 참여자만 이름을 바꿀 수 있습니다.';
+  end if;
+  room_name := btrim(coalesce(room_name, ''));
+  if char_length(room_name) not between 1 and 50 then raise exception '대화방 이름은 1~50자로 입력하세요.'; end if;
+  update public.chat_rooms set name = room_name where id = target_room;
+end $$;
+create or replace function public.leave_group_room(target_room uuid)
+returns void language plpgsql security definer set search_path=public
+as $$ begin
+  if not exists (select 1 from public.chat_rooms where id = target_room and kind = 'group') then raise exception '그룹 대화방이 아닙니다.'; end if;
+  delete from public.chat_room_members where room_id = target_room and user_id = auth.uid();
+  delete from public.chat_reads where room_id = target_room and user_id = auth.uid();
+  -- 마지막 사람이 나가면 대화방과 메시지를 정리
+  if not exists (select 1 from public.chat_room_members where room_id = target_room) then
+    delete from public.chat_rooms where id = target_room;
+  end if;
+end $$;
+revoke all on function public.create_group_room(uuid, text, uuid[]) from public;
+revoke all on function public.add_group_members(uuid, uuid[]) from public;
+revoke all on function public.rename_group_room(uuid, text) from public;
+revoke all on function public.leave_group_room(uuid) from public;
+grant execute on function public.create_group_room(uuid, text, uuid[]) to authenticated;
+grant execute on function public.add_group_members(uuid, uuid[]) to authenticated;
+grant execute on function public.rename_group_room(uuid, text) to authenticated;
+grant execute on function public.leave_group_room(uuid) to authenticated;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 9 $$;
+returns int language sql immutable as $$ select 10 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;
