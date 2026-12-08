@@ -136,6 +136,7 @@ function effective(m, ym) {
 function renderStaff() {
   const box = $('staffing');
   if (!box || !staffMode) return;
+  if (staffTab() === 'people') return renderPeople(box);
   const v = staffView(), months = Array.from({ length: v.len }, (_, i) => ymAdd(v.start, i)), nowYm = ymOf(new Date());
   const edit = canEditStaff(), projects = sortedProjects(), active = staffData.members.filter(m => m.active);
   const years = []; months.forEach(ym => { const y = ym.slice(0, 4); const last = years[years.length - 1]; if (last && last.y === y) last.n++; else years.push({ y, n: 1 }); });
@@ -144,27 +145,36 @@ function renderStaff() {
 
   // 프로젝트별 인원 (그 달 실제 투입 기준)
   const counts = {}, labelRows = {};
-  active.forEach(m => months.forEach(ym => effective(m, ym).forEach(e => {
+  active.forEach(m => months.forEach(ym => employed(m, ym) && effective(m, ym).forEach(e => {
     counts[e.key] = counts[e.key] || {}; counts[e.key][ym] = (counts[e.key][ym] || 0) + 1;
     if (e.key.startsWith('l:') || e.key === 'none') labelRows[e.key] = e.name;
   })));
-  const homeCount = pid => active.filter(m => m.home_project_id === pid).length;
+  const homeCount = pid => active.filter(m => m.home_project_id === pid && employed(m, nowYm)).length;
   const sumRow = (key, nameCell, cat, period, home) => `<tr>${nameCell}<td>${esc(cat)}</td><td class="st-period">${esc(period)}</td><td class="num">${home}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${counts[key]?.[ym] || ''}</td>`).join('')}</tr>`;
   const sumBody = projects.map(p => sumRow('p:' + p.id, `<th scope="row"><button class="st-link" data-proj="${esc(p.id)}"><span class="dot" style="background:${esc(p.color)}"></span>${esc(p.name)}</button></th>`, p.category, projPeriod(p), homeCount(p.id) || ''))
     .concat(Object.entries(labelRows).map(([k, n]) => sumRow(k, `<th scope="row"><span class="dot" style="background:${k === 'none' ? '#98a2b3' : hashColor(n)}"></span>${esc(n)}</th>`, k === 'none' ? '소속 없음·프로젝트 기간 밖' : '직접 입력', '', ''))).join('');
-  const total = `<tr class="st-total"><th scope="row">합계</th><td></td><td></td><td class="num">${active.length}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${active.length}</td>`).join('')}</tr>`;
+  const total = `<tr class="st-total"><th scope="row">합계</th><td></td><td></td><td class="num">${active.filter(m => employed(m, nowYm)).length}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${active.filter(m => employed(m, ym)).length}</td>`).join('')}</tr>`;
 
   // 직원별 월간 배정 (기본 소속별로 묶음)
-  const groups = projects.map(p => ({ p, list: sortedMembers(staffData.members.filter(m => m.home_project_id === p.id)) })).filter(g => g.list.length);
-  const orphans = sortedMembers(staffData.members.filter(m => !m.home_project_id || !projById(m.home_project_id)));
+  const shown = staffData.members.filter(m => months.some(ym => employed(m, ym)));
+  const groups = projects.map(p => ({ p, list: sortedMembers(shown.filter(m => m.home_project_id === p.id)) })).filter(g => g.list.length);
+  const orphans = sortedMembers(shown.filter(m => !m.home_project_id || !projById(m.home_project_id)));
   if (orphans.length) groups.push({ p: null, list: orphans });
   const cols = 3 + months.length;
   const memberRow = (m, i) => {
     let cells = '', k = 0;
     while (k < months.length) {
-      const ym = months[k], as = memberAsg(m.id, ym), key = as.map(a => a.id).join(',');
+      const ym = months[k], off = offState(m, ym);
+      if (off) {   // 입사 전·퇴사 후
+        let span = 1;
+        while (k + span < months.length && offState(m, months[k + span]) === off) span++;
+        const txt = off === 'before' ? '입사 전' : '퇴사';
+        cells += `<td colspan="${span}" class="st-off" title="${esc(m.name)} ${txt}"><span>${txt}</span></td>`;
+        k += span; continue;
+      }
+      const as = memberAsg(m.id, ym), key = as.map(a => a.id).join(',');
       let span = 1;
-      while (k + span < months.length && memberAsg(m.id, months[k + span]).map(a => a.id).join(',') === key) span++;
+      while (k + span < months.length && !offState(m, months[k + span]) && memberAsg(m.id, months[k + span]).map(a => a.id).join(',') === key) span++;
       const nowIn = months.slice(k, k + span).includes(nowYm);
       if (!as.length) {
         const hp = projById(m.home_project_id);
@@ -184,13 +194,13 @@ function renderStaff() {
       k += span;
     }
     const memo = [m.duty, m.note].filter(Boolean).join(' · ');
-    return `<tr class="${m.active ? '' : 'inactive'}"><td class="num st-no">${i + 1}</td><th scope="row" class="st-name"><button class="st-link" data-mem="${esc(m.id)}">${esc(m.name)}${m.active ? '' : ' <small>(비활성)</small>'}</button></th><td class="st-memo" title="${esc(memo)}">${esc(memo)}</td>${cells}</tr>`;
+    return `<tr class="${m.active ? '' : 'inactive'}"><td class="num st-no">${i + 1}</td><th scope="row" class="st-name"><button class="st-link st-who" data-mem="${esc(m.id)}">${avatarHtml(m, 22)}<span>${esc(m.name)}${m.position_title ? ` <small>${esc(m.position_title)}</small>` : ''}${m.active ? '' : ' <small>(인원 제외)</small>'}</span></button></th><td class="st-memo" title="${esc(memo)}">${esc(memo)}</td>${cells}</tr>`;
   };
-  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${cols}" scope="rowgroup"><span class="st-gwrap">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>소속 없음<span class="st-gmeta">${g.list.length}명</span>`}</span></th></tr>${g.list.map(memberRow).join('')}`).join('');
+  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${cols}" scope="rowgroup"><span class="st-gwrap">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active && employed(m, nowYm)).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>소속 없음<span class="st-gmeta">${g.list.length}명</span>`}</span></th></tr>${g.list.map(memberRow).join('')}`).join('');
 
   const empty = !staffData.members.length && !staffData.projects.length;
   box.innerHTML = `<div class="st-wrap">
-    <div class="st-head"><div><h2>인력운영</h2><p class="muted">${esc(workspaces.find(w => w.id === activeWs)?.name || '')} · 직원 ${active.length}명 · 프로젝트 ${projects.length}개</p></div>
+    <div class="st-head"><div><h2>인력운영</h2><p class="muted">${esc(workspaces.find(w => w.id === activeWs)?.name || '')} · 직원 ${active.filter(m => employed(m, nowYm)).length}명 · 프로젝트 ${projects.length}개</p>${staffTabsHtml()}</div>
       <div class="st-tools">
         <label>시작 <input type="month" id="stStart" value="${v.start}"></label>
         <label>기간 <select id="stLen">${[6, 12, 14, 18, 24].map(n => `<option value="${n}" ${n === v.len ? 'selected' : ''}>${n}개월</option>`).join('')}</select></label>
@@ -201,10 +211,12 @@ function renderStaff() {
     <section class="st-sum-wrap" aria-labelledby="stSumTitle"><h3 id="stSumTitle">프로젝트별 인원 <small>달마다 실제로 일하는 곳 기준</small></h3>
       <div class="st-scroll"><table class="st-table st-sum"><thead>${monthHead('<th colspan="4"></th>')}${monthRow('<th scope="col">프로젝트</th><th scope="col">구분</th><th scope="col">기간</th><th scope="col">소속</th>')}</thead><tbody>${sumBody}${total}</tbody></table></div></section>
     <section aria-labelledby="stGridTitle"><h3 id="stGridTitle">직원별 월간 배정 <small>${edit ? '칸을 누르면 그 달의 배정을 추가·수정합니다. 프로젝트 기간은 프로젝트 이름을 눌러 정합니다.' : '프로젝트 기간에 맞춰 표시됩니다.'}</small></h3>
-      <div class="st-legend"><span><i class="lg asg"></i>확정 배정</span><span><i class="lg plan"></i>예정 배정</span><span><i class="lg home-in"></i>소속 프로젝트 기간</span><span><i class="lg home"></i>기본 소속(기간 정보 없음)</span><span><i class="lg home-out"></i>미배정(기간 밖·소속 없음)</span><span><i class="lg now"></i>이번 달</span></div>
+      <div class="st-legend"><span><i class="lg asg"></i>확정 배정</span><span><i class="lg plan"></i>예정 배정</span><span><i class="lg home-in"></i>소속 프로젝트 기간</span><span><i class="lg home"></i>기본 소속(기간 정보 없음)</span><span><i class="lg home-out"></i>미배정(기간 밖·소속 없음)</span><span><i class="lg off"></i>입사 전·퇴사</span><span><i class="lg now"></i>이번 달</span></div>
       <div class="st-scroll"><table class="st-table st-grid"><thead>${monthHead('<th class="st-no"></th><th class="st-name"></th><th></th>')}${monthRow('<th scope="col" class="st-no">#</th><th scope="col" class="st-name">직원</th><th scope="col">업무·비고</th>')}</thead><tbody>${gridBody}</tbody></table></div></section>`}
   </div>`;
 
+  bindStaffTabs(box);
+  fillStaffPhotos(box);
   $('stStart').onchange = e => { if (e.target.value) { saveStaffView({ ...v, start: e.target.value }); renderStaff(); } };
   $('stLen').onchange = e => { saveStaffView({ ...v, len: +e.target.value }); renderStaff(); };
   if ($('stAddProject')) $('stAddProject').onclick = () => openProjectModal(null);
@@ -273,33 +285,73 @@ async function deleteAssignment(id, memberId, ym) {
 
 /* ---------- 직원 편집 ---------- */
 function openMemberModal(id) {
-  const m = id ? memById(id) : null, edit = canEditStaff();
+  const m = id ? memById(id) : null, edit = canEditStaff(), ro = edit ? '' : 'readonly', dis = edit ? '' : 'disabled';
   const all = m ? staffData.assignments.filter(a => a.member_id === m.id).sort((x, y) => String(x.start_month).localeCompare(String(y.start_month))) : [];
-  openModal(`<h3>${m ? esc(m.name) : '직원 추가'}</h3>
-    <div class="invite-form">
-      <label>이름<input id="mName" value="${esc(m?.name || '')}" maxlength="50" ${edit ? '' : 'readonly'}></label>
-      <label>기본 소속<select id="mHome" ${edit ? '' : 'disabled'}><option value="">없음</option>${projectOptions(m?.home_project_id)}</select></label>
-      <label>업무<input id="mDuty" value="${esc(m?.duty || '')}" maxlength="100" ${edit ? '' : 'readonly'}></label>
-      <label>비고<input id="mNote" value="${esc(m?.note || '')}" maxlength="200" ${edit ? '' : 'readonly'}></label>
-      <label>순서<input id="mSort" type="number" value="${m?.sort ?? (staffData.members.length + 1)}" ${edit ? '' : 'readonly'}></label>
-      <label class="check"><input type="checkbox" id="mActive" ${!m || m.active ? 'checked' : ''} ${edit ? '' : 'disabled'}> 재직 중 (끄면 인원 수에서 빠짐)</label>
+  const uniq = k => [...new Set(staffData.members.map(x => x[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko')).map(v => `<option value="${esc(v)}">`).join('');
+  let pendingPhoto = null;
+  openModal(`<div class="mm-head">
+      <div class="mm-photo" id="mPhotoBox">${avatarHtml(m || { name: '' }, 84)}</div>
+      <div><h3>${m ? esc(m.name) : '직원 추가'}</h3>${m ? `<p class="muted">${esc([m.department, m.position_title, m.job_grade].filter(Boolean).join(' · '))}${tenure(m) ? ` · 근속 ${esc(tenure(m))}` : ''} · <b>${staffStatus(m)}</b></p>` : ''}
+        ${edit ? `<div class="mm-photo-actions"><button class="secondary" id="mPhotoPick">${m?.photo_path ? '사진 바꾸기' : '사진 올리기'}</button><button class="ghost" id="mPhotoDel" ${m?.photo_path ? '' : 'hidden'}>사진 삭제</button><input type="file" id="mPhotoFile" accept="image/*" hidden></div>` : ''}</div>
     </div>
+    <div class="invite-form">
+      <label>이름<input id="mName" value="${esc(m?.name || '')}" maxlength="50" ${ro}></label>
+      <label>성별<select id="mGender" ${dis}>${['', '남', '여'].map(g => `<option value="${g}" ${(m?.gender || '') === g ? 'selected' : ''}>${g || '선택 안 함'}</option>`).join('')}</select></label>
+      <label>부서<input id="mDept" list="dlDept" value="${esc(m?.department || '')}" maxlength="50" ${ro}></label>
+      <label>직위<input id="mPos" list="dlPos" value="${esc(m?.position_title || '')}" maxlength="30" placeholder="예: 과장" ${ro}></label>
+      <label>직급<input id="mGrade" list="dlGrade" value="${esc(m?.job_grade || '')}" maxlength="30" placeholder="예: 4급" ${ro}></label>
+      <label>입사일<input id="mHire" type="date" value="${esc(day10(m?.hire_date))}" ${ro}></label>
+      <label>퇴사일<input id="mLeave" type="date" value="${esc(day10(m?.leave_date))}" ${ro}></label>
+      <label>기본 소속<select id="mHome" ${dis}><option value="">없음</option>${projectOptions(m?.home_project_id)}</select></label>
+      <label>업무<input id="mDuty" value="${esc(m?.duty || '')}" maxlength="100" ${ro}></label>
+      <label>비고<input id="mNote" value="${esc(m?.note || '')}" maxlength="200" ${ro}></label>
+      <label>순서<input id="mSort" type="number" value="${m?.sort ?? (staffData.members.length + 1)}" ${ro}></label>
+      <label class="check"><input type="checkbox" id="mActive" ${!m || m.active ? 'checked' : ''} ${dis}> 인력운영 인원에 포함 (재직 기간 동안)</label>
+    </div>
+    <datalist id="dlDept">${uniq('department')}</datalist><datalist id="dlPos">${uniq('position_title')}</datalist><datalist id="dlGrade">${uniq('job_grade')}</datalist>
+    <p class="muted" style="font-size:12px">월간 배정표에는 입사한 달부터 퇴사한 달까지만 표시되고, 그 밖의 달은 '입사 전'·'퇴사'로 나옵니다.</p>
     ${m ? `<h4>배정 ${all.length}건</h4>${all.length ? all.map(a => `<div class="member-row"><div class="member-who"><b><span class="dot" style="background:${esc(asgColor(a))}"></span>${esc(asgName(a))}${a.status === '예정' ? ' (예정)' : ''}</b><small>${esc(ymLong(ymFromDate(a.start_month)))} ~ ${esc(ymLong(ymFromDate(a.end_month)))}${a.note ? ' · ' + esc(a.note) : ''}</small></div>${edit ? `<button class="secondary" data-open="${esc(a.id)}">수정</button>` : ''}</div>`).join('') : '<p class="muted">배정이 없으면 기본 소속 업무로 표시됩니다.</p>'}` : ''}
     <div class="modal-actions">${m && edit ? '<button class="ghost danger" id="mDelete" style="margin-right:auto">직원 삭제</button>' : ''}<button class="secondary" id="mCancel">${edit ? '취소' : '닫기'}</button>${edit ? `<button id="mSave">${m ? '저장' : '추가'}</button>` : ''}</div>`);
   $('modal').classList.add('wide');
+  fillStaffPhotos($('mPhotoBox'));
   $('mCancel').onclick = closeModal;
+  const showPhoto = () => {
+    const shown = pendingPhoto === 'remove' ? '' : pendingPhoto ? pendingPhoto.dataUrl : (m?.photo_path || '');
+    $('mPhotoBox').innerHTML = avatarHtml({ name: $('mName').value || m?.name || '', photo_path: shown }, 84);
+    fillStaffPhotos($('mPhotoBox'));
+    if ($('mPhotoDel')) $('mPhotoDel').hidden = !shown;
+  };
+  if ($('mPhotoPick')) {
+    $('mPhotoPick').onclick = () => $('mPhotoFile').click();
+    $('mPhotoFile').onchange = async e => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (!f) return;
+      try { pendingPhoto = await resizePhoto(f); showPhoto(); } catch (err) { toast(err.message); }
+    };
+    $('mPhotoDel').onclick = () => { pendingPhoto = m?.photo_path ? 'remove' : null; showPhoto(); };
+    dropZone($('mPhotoBox'), '사진을 놓으세요', async files => { try { pendingPhoto = await resizePhoto(files[0]); showPhoto(); } catch (err) { toast(err.message); } });
+  }
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { const a = staffData.assignments.find(x => x.id === b.dataset.open); openAssignModal(m.id, ymFromDate(a.start_month), a.id); });
   if ($('mDelete')) $('mDelete').onclick = async () => {
-    if (!confirm(`${m.name} 님을 삭제할까요? 배정 ${all.length}건도 함께 삭제됩니다. 잠시 빠지는 경우라면 '재직 중'을 끄세요.`)) return;
-    try { await ST.remove('staff_members', m.id); } catch (e) { return toast('삭제하지 못했습니다: ' + e.message); }
+    if (!confirm(`${m.name} 님을 삭제할까요? 배정 ${all.length}건과 프로필 사진도 함께 삭제됩니다.\n퇴사한 직원은 삭제하지 말고 퇴사일을 입력하면 기록이 남습니다.`)) return;
+    try { await removeStaffPhotoFile(m); await ST.remove('staff_members', m.id); } catch (e) { return toast('삭제하지 못했습니다: ' + e.message); }
     closeModal(); toast('삭제했습니다.'); loadStaff();
   };
   if ($('mSave')) $('mSave').onclick = async () => {
     const name = $('mName').value.trim(); if (!name) return toast('이름을 입력하세요.');
-    const row = { name, home_project_id: $('mHome').value || null, duty: $('mDuty').value.trim(), note: $('mNote').value.trim(), sort: +$('mSort').value || 0, active: $('mActive').checked };
+    const hire = $('mHire').value || null, leave = $('mLeave').value || null;
+    if (hire && leave && leave < hire) return toast('퇴사일이 입사일보다 빠릅니다.');
+    const row = { name, gender: $('mGender').value, department: $('mDept').value.trim(), position_title: $('mPos').value.trim(), job_grade: $('mGrade').value.trim(),
+      hire_date: hire, leave_date: leave, home_project_id: $('mHome').value || null, duty: $('mDuty').value.trim(), note: $('mNote').value.trim(), sort: +$('mSort').value || 0, active: $('mActive').checked };
     $('mSave').disabled = true;
-    try { if (m) await ST.update('staff_members', m.id, row); else await ST.insert('staff_members', row); }
-    catch (e) { $('mSave').disabled = false; return toast('저장하지 못했습니다: ' + e.message); }
+    try {
+      let target = m;
+      if (m) await ST.update('staff_members', m.id, row); else target = (await ST.insert('staff_members', { ...row, photo_path: '' }))[0];
+      if (pendingPhoto && target) {
+        try { await saveStaffPhoto(target, pendingPhoto); }
+        catch (e) { closeModal(); loadStaff(); return toast('정보는 저장했지만 ' + e.message); }
+      }
+    } catch (e) { $('mSave').disabled = false; return toast('저장하지 못했습니다: ' + e.message); }
     closeModal(); toast(m ? '저장했습니다.' : '직원을 추가했습니다.'); loadStaff();
   };
 }
@@ -354,13 +406,17 @@ function openStaffIO() {
   openModal(`<h3>가져오기 · 내보내기</h3>
     <div class="io-list">
       ${edit ? `<button class="io-item" id="ioImport"><b>파일 가져오기 (JSON)</b><span>엑셀에서 변환한 파일이나 백업 파일을 불러옵니다. 같은 이름의 프로젝트·직원은 건너뛰고, 이미 있는 배정은 중복으로 넣지 않습니다.</span></button>` : ''}
-      <button class="io-item" id="ioCsv"><b>엑셀로 내보내기 (CSV)</b><span>지금 보이는 기간의 직원별 월간 배정표를 엑셀에서 열 수 있는 파일로 받습니다.</span></button>
+      ${edit ? `<button class="io-item" id="ioPplImport"><b>사원 목록 가져오기 (엑셀 CSV)</b><span>엑셀에서 "CSV"로 저장한 사원 목록을 불러옵니다. 첫 줄 머리글에 이름·부서·직위·직급·성별·입사일·퇴사일·기본 소속·업무·비고 중 있는 칸만 읽고, 같은 이름은 정보를 갱신합니다.</span></button>` : ''}
+      <button class="io-item" id="ioPplCsv"><b>사원 목록 내보내기 (CSV)</b><span>사원 목록 전체를 엑셀에서 열 수 있는 파일로 받습니다. 이 파일을 고쳐서 다시 가져올 수도 있습니다.</span></button>
+      <button class="io-item" id="ioCsv"><b>월간 배정표 내보내기 (CSV)</b><span>지금 보이는 기간의 직원별 월간 배정표를 엑셀에서 열 수 있는 파일로 받습니다.</span></button>
       <button class="io-item" id="ioJson"><b>백업 받기 (JSON)</b><span>프로젝트·직원·배정 전체를 파일로 받습니다. 다른 워크스페이스로 옮길 때도 씁니다.</span></button>
     </div>
     <div class="modal-actions"><button class="secondary" id="ioClose">닫기</button></div>`);
   $('ioClose').onclick = closeModal;
   if ($('ioImport')) $('ioImport').onclick = () => { closeModal(); importStaff(); };
   $('ioCsv').onclick = () => { exportStaffCsv(); closeModal(); };
+  $('ioPplCsv').onclick = () => { exportPeopleCsv(); closeModal(); };
+  if ($('ioPplImport')) $('ioPplImport').onclick = () => { closeModal(); importPeopleCsv(); };
   $('ioJson').onclick = () => { exportStaffJson(); closeModal(); };
 }
 function download(name, text, type) {
@@ -382,7 +438,7 @@ function exportStaffCsv() {
 }
 function exportStaffJson() {
   const projects = sortedProjects().map(p => ({ name: p.name, category: p.category, start_date: p.start_date, end_date: p.end_date, period_note: p.period_note, color: p.color, sort: p.sort }));
-  const members = sortedMembers(staffData.members).map(m => ({ name: m.name, home: projById(m.home_project_id)?.name || '', duty: m.duty, note: m.note, active: m.active, sort: m.sort }));
+  const members = sortedMembers(staffData.members).map(m => ({ name: m.name, home: projById(m.home_project_id)?.name || '', duty: m.duty, note: m.note, active: m.active, sort: m.sort, department: m.department || '', position_title: m.position_title || '', job_grade: m.job_grade || '', gender: m.gender || '', hire_date: day10(m.hire_date) || null, leave_date: day10(m.leave_date) || null }));
   const assignments = staffData.assignments.map(a => ({ member: memById(a.member_id)?.name, project: a.project_id ? projById(a.project_id)?.name : null, label: a.label, start: ymFromDate(a.start_month), end: ymFromDate(a.end_month), status: a.status, note: a.note }));
   download(`인력운영_백업_${ymOf(new Date())}.json`, JSON.stringify({ format: 'teamnote-staffing', version: 1, projects, members, assignments }, null, 1), 'application/json');
 }
@@ -408,7 +464,7 @@ async function runImport(d) {
     toast('가져오는 중...');
     const ps = await ST.insert('staff_projects', newP.map((p, i) => ({ name: String(p.name).slice(0, 100), category: p.category || '', start_date: ok(p.start_date), end_date: ok(p.end_date), period_note: p.period_note || '', color: /^#[0-9a-fA-F]{6}$/.test(p.color || '') ? p.color : STAFF_PALETTE[i % STAFF_PALETTE.length], sort: +p.sort || 0 })));
     ps.forEach(p => pName.set(p.name, p.id));
-    const ms = await ST.insert('staff_members', newM.map(m => ({ name: String(m.name).slice(0, 50), home_project_id: pName.get(m.home) || null, duty: m.duty || '', note: m.note || '', active: m.active !== false, sort: +m.sort || 0 })));
+    const ms = await ST.insert('staff_members', newM.map(m => ({ name: String(m.name).slice(0, 50), home_project_id: pName.get(m.home) || null, duty: m.duty || '', note: m.note || '', active: m.active !== false, sort: +m.sort || 0, department: String(m.department || '').slice(0, 50), position_title: String(m.position_title || '').slice(0, 30), job_grade: String(m.job_grade || '').slice(0, 30), gender: ['남', '여'].includes(m.gender) ? m.gender : '', hire_date: ok(m.hire_date), leave_date: ok(m.hire_date) && ok(m.leave_date) && m.leave_date < m.hire_date ? null : ok(m.leave_date) })));
     ms.forEach(m => mName.set(m.name, m.id));
     const seen = new Set(staffData.assignments.map(a => [a.member_id, asgName(a), ymFromDate(a.start_month), ymFromDate(a.end_month)].join('|')));
     const rows = [];

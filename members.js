@@ -147,6 +147,14 @@ async function removeWorkspaceFiles(wsId) {
       const paths = (files || []).filter(f => f.name && f.id !== null).map(f => `${dir}/${f.name}`);
       if (paths.length) { const { error } = await sb.storage.from('attachments').remove(paths); if (!error) removed += paths.length; }
     }
+    // 인력운영 프로필 사진: <워크스페이스>/staff/<직원>/<파일>
+    const { data: people } = await sb.storage.from('attachments').list(`${wsId}/staff`, { limit: 1000 });
+    for (const d of (people || []).filter(x => x.name && x.id === null)) {
+      const dir = `${wsId}/staff/${d.name}`;
+      const { data: files } = await sb.storage.from('attachments').list(dir, { limit: 1000 });
+      const paths = (files || []).filter(f => f.name && f.id !== null).map(f => `${dir}/${f.name}`);
+      if (paths.length) { const { error } = await sb.storage.from('attachments').remove(paths); if (!error) removed += paths.length; }
+    }
   } catch (e) {}
   return removed;
 }

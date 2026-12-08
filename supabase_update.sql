@@ -1,4 +1,4 @@
--- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.12 누적)
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.13 누적)
 -- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
 -- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
 
@@ -1038,7 +1038,44 @@ do $$ declare f text; begin
   end if;
 end $$;
 
+-- 16) 사원 목록 (v2.13): 인력운영 직원에 부서·직위·직급·입사일·퇴사일·성별·프로필 사진
+alter table public.staff_members add column if not exists department text not null default '';
+alter table public.staff_members add column if not exists position_title text not null default '';
+alter table public.staff_members add column if not exists job_grade text not null default '';
+alter table public.staff_members add column if not exists gender text not null default '';
+alter table public.staff_members add column if not exists hire_date date;
+alter table public.staff_members add column if not exists leave_date date;
+alter table public.staff_members add column if not exists photo_path text not null default '';
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'staff_members_hr_check') then
+    alter table public.staff_members add constraint staff_members_hr_check check (
+      gender in ('', '남', '여')
+      and char_length(department) <= 50 and char_length(position_title) <= 30 and char_length(job_grade) <= 30
+      and (hire_date is null or leave_date is null or leave_date >= hire_date)
+      -- 사진은 저장소의 <워크스페이스>/staff/<직원>/ 아래에만 둘 수 있음
+      and (photo_path = '' or photo_path like workspace_id::text || '/staff/' || id::text || '/%'));
+  end if;
+end $$;
+
+-- 프로필 사진 저장소 권한: 워크스페이스 구성원은 보기, 편집자(소유자·관리자·멤버)는 올리기·지우기
+drop policy if exists "teamnote_staff_photo_select" on storage.objects;
+create policy "teamnote_staff_photo_select" on storage.objects for select to authenticated
+  using (bucket_id = 'attachments' and (storage.foldername(objects.name))[2] = 'staff'
+    and public.is_workspace_member(public.try_uuid((storage.foldername(objects.name))[1]))
+    and exists (select 1 from public.staff_members m where m.id = public.try_uuid((storage.foldername(objects.name))[3])
+                and m.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
+drop policy if exists "teamnote_staff_photo_insert" on storage.objects;
+create policy "teamnote_staff_photo_insert" on storage.objects for insert to authenticated
+  with check (bucket_id = 'attachments' and (storage.foldername(objects.name))[2] = 'staff'
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member')
+    and exists (select 1 from public.staff_members m where m.id = public.try_uuid((storage.foldername(objects.name))[3])
+                and m.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
+drop policy if exists "teamnote_staff_photo_delete" on storage.objects;
+create policy "teamnote_staff_photo_delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'attachments' and (storage.foldername(objects.name))[2] = 'staff'
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member'));
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 12 $$;
+returns int language sql immutable as $$ select 13 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

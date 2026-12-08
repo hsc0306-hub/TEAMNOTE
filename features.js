@@ -1,5 +1,5 @@
 // TEAMNOTE 부가 기능: DB 업데이트 확인, 버전 기록, 댓글, 사진·파일 첨부
-const REQUIRED_DB_VERSION = 12;
+const REQUIRED_DB_VERSION = 13;
 let dbVersion = null, commentsOpen = false, commentList = [], commentCounts = {}, showResolved = false, pendingQuote = '';
 const signedCache = {};
 const curNote = () => notes.find(n => n.id === selected);
