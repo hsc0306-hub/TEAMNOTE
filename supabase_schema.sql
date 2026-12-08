@@ -1,4 +1,4 @@
--- TEAMNOTE v2.8: multi-workspace schema
+-- TEAMNOTE v2.9: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -508,7 +508,203 @@ end $$;
 revoke all on function public.delete_workspace(uuid, text) from public;
 grant execute on function public.delete_workspace(uuid, text) to authenticated;
 
+-- 12) 채팅 (v2.9): 워크스페이스 전체 대화방 + 1:1 대화
+--     전체 대화방은 구성원 모두, 1:1 대화는 당사자 두 사람만 볼 수 있음 (소유자·관리자도 남의 1:1은 못 봄)
+create table if not exists public.chat_rooms (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  kind text not null check (kind in ('workspace','dm')),
+  dm_key text,
+  created_at timestamptz not null default now(),
+  check ((kind = 'dm') = (dm_key is not null))
+);
+create unique index if not exists chat_rooms_ws_room on public.chat_rooms(workspace_id) where kind = 'workspace';
+create unique index if not exists chat_rooms_dm_key on public.chat_rooms(workspace_id, dm_key) where kind = 'dm';
+create table if not exists public.chat_room_members (
+  room_id uuid not null references public.chat_rooms(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  primary key (room_id, user_id)
+);
+create table if not exists public.chat_messages (
+  id uuid primary key default gen_random_uuid(),
+  room_id uuid not null references public.chat_rooms(id) on delete cascade,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  author_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  body text not null default '' check (char_length(body) <= 4000),
+  attachments jsonb not null default '[]'::jsonb check (jsonb_typeof(attachments) = 'array' and jsonb_array_length(attachments) <= 10),
+  mentions uuid[] not null default '{}',
+  edited_at timestamptz,
+  deleted_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index if not exists chat_messages_room_idx on public.chat_messages(room_id, created_at desc);
+create index if not exists chat_messages_ws_idx on public.chat_messages(workspace_id);
+create table if not exists public.chat_reads (
+  room_id uuid not null references public.chat_rooms(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  last_read_at timestamptz not null default now(),
+  primary key (room_id, user_id)
+);
+
+-- 이 대화방을 볼 수 있는가: 워크스페이스 구성원이고, 1:1이면 당사자
+create or replace function public.can_access_room(target_room uuid)
+returns boolean language sql stable security definer set search_path=public
+as $$ select exists (
+  select 1 from public.chat_rooms r
+  where r.id = target_room and public.is_workspace_member(r.workspace_id)
+    and (r.kind = 'workspace' or exists (select 1 from public.chat_room_members cm where cm.room_id = r.id and cm.user_id = auth.uid()))
+) $$;
+
+alter table public.chat_rooms enable row level security;
+alter table public.chat_room_members enable row level security;
+alter table public.chat_messages enable row level security;
+alter table public.chat_reads enable row level security;
+drop policy if exists "chat_rooms_select" on public.chat_rooms;
+create policy "chat_rooms_select" on public.chat_rooms for select to authenticated using (public.can_access_room(id));
+drop policy if exists "chat_room_members_select" on public.chat_room_members;
+create policy "chat_room_members_select" on public.chat_room_members for select to authenticated using (public.can_access_room(room_id));
+drop policy if exists "chat_messages_select" on public.chat_messages;
+create policy "chat_messages_select" on public.chat_messages for select to authenticated using (public.can_access_room(room_id));
+drop policy if exists "chat_messages_insert" on public.chat_messages;
+create policy "chat_messages_insert" on public.chat_messages for insert to authenticated
+  with check (author_id = auth.uid() and deleted_at is null and edited_at is null and public.can_access_room(room_id));
+drop policy if exists "chat_messages_update" on public.chat_messages;
+create policy "chat_messages_update" on public.chat_messages for update to authenticated
+  using (public.can_access_room(room_id) and (author_id = auth.uid() or public.workspace_role(workspace_id) in ('owner','admin')))
+  with check (public.can_access_room(room_id));
+drop policy if exists "chat_reads_own" on public.chat_reads;
+create policy "chat_reads_own" on public.chat_reads for all to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid() and public.can_access_room(room_id));
+
+-- 메시지 저장 전 확인: 대화방과 워크스페이스 일치, 빈 메시지 금지 / 수정·삭제 규칙
+create or replace function public.guard_chat_message()
+returns trigger language plpgsql security definer set search_path=public
+as $$ begin
+  if tg_op = 'INSERT' then
+    if not exists (select 1 from public.chat_rooms r where r.id = new.room_id and r.workspace_id = new.workspace_id) then
+      raise exception '대화방과 워크스페이스가 맞지 않습니다.';
+    end if;
+    new.body := btrim(new.body);
+    if new.body = '' and jsonb_array_length(new.attachments) = 0 then raise exception '빈 메시지는 보낼 수 없습니다.'; end if;
+    new.created_at := now();
+    return new;
+  end if;
+  if new.room_id <> old.room_id or new.workspace_id <> old.workspace_id or new.author_id <> old.author_id or new.created_at <> old.created_at then
+    raise exception '메시지의 작성 정보는 바꿀 수 없습니다.';
+  end if;
+  if old.deleted_at is not null then raise exception '삭제된 메시지는 고칠 수 없습니다.'; end if;
+  if new.deleted_at is not null then
+    -- 삭제: 내용·첨부·멘션을 비우고 흔적만 남김 (작성자 또는 소유자·관리자)
+    new.deleted_at := now(); new.body := ''; new.attachments := '[]'::jsonb; new.mentions := '{}';
+    return new;
+  end if;
+  if auth.uid() is not null and old.author_id <> auth.uid() then raise exception '메시지는 작성자만 고칠 수 있습니다.'; end if;
+  new.body := btrim(new.body);
+  if new.body = '' and jsonb_array_length(new.attachments) = 0 then raise exception '빈 메시지로 고칠 수 없습니다.'; end if;
+  if new.body is distinct from old.body or new.attachments is distinct from old.attachments then new.edited_at := now(); else new.edited_at := old.edited_at; end if;
+  return new;
+end $$;
+drop trigger if exists chat_messages_guard on public.chat_messages;
+create trigger chat_messages_guard before insert or update on public.chat_messages
+  for each row execute function public.guard_chat_message();
+
+-- 대화방 열기: 전체 대화방은 없으면 만들고, 1:1은 두 사람 사이에 하나만
+create or replace function public.get_workspace_room(target_workspace uuid)
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare rid uuid; begin
+  if not public.is_workspace_member(target_workspace) then raise exception '워크스페이스 구성원이 아닙니다.'; end if;
+  select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'workspace';
+  if rid is null then
+    insert into public.chat_rooms(workspace_id, kind) values (target_workspace, 'workspace')
+      on conflict do nothing returning id into rid;
+    if rid is null then select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'workspace'; end if;
+  end if;
+  return rid;
+end $$;
+create or replace function public.get_dm_room(target_workspace uuid, other_user uuid)
+returns uuid language plpgsql security definer set search_path=public
+as $$ declare rid uuid; k text; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  if other_user = auth.uid() then raise exception '나와의 1:1 대화는 만들 수 없습니다.'; end if;
+  if not public.is_workspace_member(target_workspace)
+     or not exists (select 1 from public.workspace_members m where m.workspace_id = target_workspace and m.user_id = other_user) then
+    raise exception '같은 워크스페이스 구성원과만 대화할 수 있습니다.';
+  end if;
+  k := least(auth.uid()::text, other_user::text) || ':' || greatest(auth.uid()::text, other_user::text);
+  select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'dm' and dm_key = k;
+  if rid is null then
+    insert into public.chat_rooms(workspace_id, kind, dm_key) values (target_workspace, 'dm', k)
+      on conflict do nothing returning id into rid;
+    if rid is null then select id into rid from public.chat_rooms where workspace_id = target_workspace and kind = 'dm' and dm_key = k; end if;
+    insert into public.chat_room_members(room_id, user_id) values (rid, auth.uid()), (rid, other_user) on conflict do nothing;
+  end if;
+  return rid;
+end $$;
+-- 안 읽은 메시지 수와 나를 멘션한 수 (처음 들어온 사람은 가입 이후 메시지만)
+create or replace function public.chat_unread_counts(target_workspace uuid)
+returns table(room_id uuid, unread int, mentions int)
+language sql stable security definer set search_path=public
+as $$ select r.id,
+    count(m.id)::int,
+    (count(m.id) filter (where auth.uid() = any(m.mentions)))::int
+  from public.chat_rooms r
+  left join public.chat_reads cr on cr.room_id = r.id and cr.user_id = auth.uid()
+  left join public.workspace_members wm on wm.workspace_id = r.workspace_id and wm.user_id = auth.uid()
+  left join public.chat_messages m on m.room_id = r.id and m.deleted_at is null and m.author_id <> auth.uid()
+    and m.created_at > coalesce(cr.last_read_at, wm.joined_at, '-infinity'::timestamptz)
+  where r.workspace_id = target_workspace and public.can_access_room(r.id)
+  group by r.id $$;
+create or replace function public.mark_room_read(target_room uuid)
+returns void language plpgsql security definer set search_path=public
+as $$ begin
+  if not public.can_access_room(target_room) then raise exception '대화방에 접근할 수 없습니다.'; end if;
+  insert into public.chat_reads(room_id, user_id, last_read_at) values (target_room, auth.uid(), now())
+    on conflict (room_id, user_id) do update set last_read_at = excluded.last_read_at;
+end $$;
+revoke all on function public.can_access_room(uuid) from public;
+revoke all on function public.get_workspace_room(uuid) from public;
+revoke all on function public.get_dm_room(uuid, uuid) from public;
+revoke all on function public.chat_unread_counts(uuid) from public;
+revoke all on function public.mark_room_read(uuid) from public;
+grant execute on function public.can_access_room(uuid) to authenticated;
+grant execute on function public.get_workspace_room(uuid) to authenticated;
+grant execute on function public.get_dm_room(uuid, uuid) to authenticated;
+grant execute on function public.chat_unread_counts(uuid) to authenticated;
+grant execute on function public.mark_room_read(uuid) to authenticated;
+grant select on table public.chat_rooms, public.chat_room_members to authenticated;
+grant select, insert, update on table public.chat_messages to authenticated;
+grant select, insert, update, delete on table public.chat_reads to authenticated;
+
+-- 채팅 사진·파일: 저장소 경로 <워크스페이스>/chat-<대화방>/<파일>. 대화방 참여자만 보고 올림,
+--                삭제는 그 파일을 보낸 사람이나 소유자·관리자
+create or replace function public.chat_file_room(object_name text)
+returns uuid language sql immutable
+as $$ select case when (storage.foldername(object_name))[2] like 'chat-%'
+  then public.try_uuid(substr((storage.foldername(object_name))[2], 6)) end $$;
+grant execute on function public.chat_file_room(text) to authenticated;
+drop policy if exists "teamnote_chat_files_select" on storage.objects;
+create policy "teamnote_chat_files_select" on storage.objects for select to authenticated
+  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
+    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(name) and r.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+drop policy if exists "teamnote_chat_files_insert" on storage.objects;
+create policy "teamnote_chat_files_insert" on storage.objects for insert to authenticated
+  with check (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
+    and exists (select 1 from public.chat_rooms r where r.id = public.chat_file_room(name) and r.workspace_id = public.try_uuid((storage.foldername(name))[1])));
+drop policy if exists "teamnote_chat_files_delete" on storage.objects;
+create policy "teamnote_chat_files_delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'attachments' and public.can_access_room(public.chat_file_room(name))
+    and exists (select 1 from public.chat_messages m where m.room_id = public.chat_file_room(name)
+      and m.attachments @> jsonb_build_array(jsonb_build_object('path', name))
+      and (m.author_id = auth.uid() or public.workspace_role(m.workspace_id) in ('owner','admin'))));
+
+do $$ begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'chat_messages') then
+    alter publication supabase_realtime add table public.chat_messages;
+  end if;
+end $$;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 8 $$;
+returns int language sql immutable as $$ select 9 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

@@ -38,6 +38,8 @@ function connectChannel(ws, filter) {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_members', filter }, () => onStaffChange())
     .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_assignments', filter }, () => onStaffChange())
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'staff_assignments' }, () => onStaffChange())
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter }, p => onChatMessage('INSERT', p.new))
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages', filter }, p => onChatMessage('UPDATE', p.new))
     .on('presence', { event: 'sync' }, () => { presenceState = rtChannel ? rtChannel.presenceState() : {}; renderPresence(); })
     .subscribe(status => {
       if (status !== 'SUBSCRIBED') return;

@@ -63,6 +63,7 @@ const ST = {
 
 /* ---------- 화면 전환 ---------- */
 function openStaffing() {
+  if (typeof exitChat === 'function') exitChat();
   if (sb && dbVersion !== null && dbVersion < REQUIRED_DB_VERSION) { staffMode = true; document.querySelector('.app').classList.add('staff-mode'); markStaffNav(); $('staffing').innerHTML = ''; showDbBanner(true); return; }
   flushSave();
   staffMode = true;
