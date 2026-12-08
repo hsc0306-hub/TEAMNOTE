@@ -10,7 +10,7 @@
 <div class="modal-back" id="modalBack"><div class="modal" id="modal"></div></div><div class="toast" id="toast"></div>
 <script>
 // Supabase 연결 시 아래 두 값을 입력하세요. service_role 키는 절대 사용하지 마세요.
-const SUPABASE_URL="YOUR_SUPABASE_URL", SUPABASE_ANON_KEY="YOUR_SUPABASE_ANON_KEY";
+const SUPABASE_URL="https://ngsaedckdxotsruizccd.supabase.co", SUPABASE_ANON_KEY="sb_publishable_MBaltJSdExbqiFo_gdDUQQ_bYchSqvt";
 const $=id=>document.getElementById(id), KEY="teamnote_v2_data";let sb=null,user=null,workspaces=[],activeWs=null,notes=[],view="all",selected=null,timer=null;
 const seedWs=[{id:"personal",name:"개인 워크스페이스",kind:"개인",role:"owner"},{id:"company",name:"회사 업무",kind:"회사",role:"owner"},{id:"project",name:"프로젝트 협업",kind:"프로젝트",role:"owner"}];
 const seedNotes=[{id:"welcome",workspace_id:"personal",title:"TEAMNOTE 시작하기",body:"TEAMNOTE 멀티 워크스페이스 버전입니다.\\n\\n왼쪽 상단에서 워크스페이스를 전환하거나 새 공간을 만들 수 있습니다.\\n\\n각 워크스페이스의 문서는 서로 분리되어 저장됩니다. 문서를 작성하고 폴더를 선택해 정리해보세요.\\n\\n현재 데모 모드에서는 이 브라우저에 데이터가 저장됩니다.",folder:"업무",is_starred:true,is_shared:false,updated_at:new Date().toISOString()}];
