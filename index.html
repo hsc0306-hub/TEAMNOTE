@@ -10,7 +10,7 @@
 <div class="modal-back" id="modalBack"><div class="modal" id="modal"></div></div><div class="toast" id="toast"></div>
 <script>
 // Supabase 연결 시 아래 두 값을 입력하세요. service_role 키는 절대 사용하지 마세요.
-const SUPABASE_URL="https://ngsaedckdxotsruizccd.supabase.co", SUPABASE_ANON_KEY="sb_publishable_MBaltJSdExbqiFo_gdDUQQ_bYchSqvt";
+const SUPABASE_URL="YOUR_SUPABASE_URL", SUPABASE_ANON_KEY="YOUR_SUPABASE_ANON_KEY";
 const $=id=>document.getElementById(id), KEY="teamnote_v2_data";let sb=null,user=null,workspaces=[],activeWs=null,notes=[],view="all",selected=null,timer=null;
 const seedWs=[{id:"personal",name:"개인 워크스페이스",kind:"개인",role:"owner"},{id:"company",name:"회사 업무",kind:"회사",role:"owner"},{id:"project",name:"프로젝트 협업",kind:"프로젝트",role:"owner"}];
 const seedNotes=[{id:"welcome",workspace_id:"personal",title:"TEAMNOTE 시작하기",body:"TEAMNOTE 멀티 워크스페이스 버전입니다.\\n\\n왼쪽 상단에서 워크스페이스를 전환하거나 새 공간을 만들 수 있습니다.\\n\\n각 워크스페이스의 문서는 서로 분리되어 저장됩니다. 문서를 작성하고 폴더를 선택해 정리해보세요.\\n\\n현재 데모 모드에서는 이 브라우저에 데이터가 저장됩니다.",folder:"업무",is_starred:true,is_shared:false,updated_at:new Date().toISOString()}];
@@ -37,7 +37,23 @@ async function doCreateWorkspace(){let name=$('wsName').value.trim(),description
 function shareSettings(){let n=notes.find(x=>x.id===selected);if(!n)return;openModal(`<h3>문서 공유 설정</h3><p>현재 워크스페이스 구성원에게 문서를 공유할지 선택합니다.</p><label><input type="checkbox" id="sharedCheck" ${n.is_shared?'checked':''} style="width:auto"> 워크스페이스 구성원에게 공유</label><div class="modal-actions"><button class="secondary" id="cancelShare">취소</button><button id="saveShare">저장</button></div>`);$('cancelShare').onclick=closeModal;$('saveShare').onclick=async()=>{n.is_shared=$('sharedCheck').checked;if(sb){const {error}=await sb.from('notes').update({is_shared:n.is_shared}).eq('id',n.id);if(error){toast(error.message);return}}else saveLocal();closeModal();selectNote(n.id);toast('공유 설정을 저장했습니다.')}}
 function addFolder(){openModal(`<h3>폴더 추가</h3><p>폴더는 현재 워크스페이스 안에서 사용됩니다. 첫 버전에서는 기본 폴더 외 사용자 정의 폴더는 데모 UI로 표시됩니다.</p><input id="folderName" placeholder="예: 고객사, 개발, 운영"><div class="modal-actions"><button class="secondary" id="cancelFolder">취소</button><button id="addFolderBtn">추가</button></div>`);$('cancelFolder').onclick=closeModal;$('addFolderBtn').onclick=()=>{let v=$('folderName').value.trim();if(!v)return toast('폴더 이름을 입력하세요.');let e=document.createElement('div');e.className='nav';e.dataset.view='folder:'+v;e.textContent='▰ '+v;e.onclick=()=>setView(e.dataset.view);document.querySelector('.side-label').after(e);closeModal();setView('folder:'+v)}}
 function setView(v){view=v;document.querySelectorAll('.nav[data-view]').forEach(e=>e.classList.toggle('active',e.dataset.view===v));$('listTitle').textContent=v==='all'?'전체 문서':v==='starred'?'즐겨찾기':v==='recent'?'최근 문서':v.slice(7);renderList()}
-function authScreen(){$('editorWrap').innerHTML=`<div class="empty"><div style="max-width:420px;width:100%"><div class="big">🔐</div><h2>TEAMNOTE 로그인</h2><input class="search" id="email" placeholder="이메일"><input class="search" id="password" type="password" placeholder="비밀번호"><button id="login">로그인</button> <button class="secondary" id="signup">회원가입</button></div></div>`;$('login').onclick=()=>auth('login');$('signup').onclick=()=>auth('signup')}
-async function auth(mode){let email=$('email').value,password=$('password').value;let r=mode==='login'?await sb.auth.signInWithPassword({email,password}):await sb.auth.signUp({email,password});if(r.error)toast(r.error.message);else location.reload()}
+function authScreen(){$('editorWrap').innerHTML=`<div class="empty"><div style="max-width:420px;width:100%"><div class="big">🔐</div><h2>TEAMNOTE 로그인</h2><p>이메일과 비밀번호를 입력하세요.</p><input class="search" id="email" type="email" autocomplete="email" placeholder="이메일 주소"><input class="search" id="password" type="password" autocomplete="new-password" placeholder="비밀번호 (6자 이상)"><button id="login">로그인</button> <button class="secondary" id="signup">회원가입</button><p id="authMessage" role="status" style="min-height:24px;margin-top:14px;color:#3977d5"></p></div></div>`;$('login').onclick=()=>auth('login');$('signup').onclick=()=>auth('signup')}
+async function auth(mode){
+ const email=$('email').value.trim(),password=$('password').value;
+ const message=$('authMessage');
+ if(!email||!password){if(message)message.textContent='이메일과 비밀번호를 모두 입력해 주세요.';return}
+ if(password.length<6){if(message)message.textContent='비밀번호는 6자 이상 입력해 주세요.';return}
+ const loginBtn=$('login'),signupBtn=$('signup');loginBtn.disabled=true;signupBtn.disabled=true;
+ if(message)message.textContent=mode==='signup'?'회원가입을 처리하고 있습니다...':'로그인 중입니다...';
+ try{
+  let r;
+  if(mode==='login') r=await sb.auth.signInWithPassword({email,password});
+  else r=await sb.auth.signUp({email,password,options:{emailRedirectTo:window.location.origin+window.location.pathname}});
+  if(r.error){if(message)message.textContent=r.error.message;toast(r.error.message);return}
+  if(mode==='signup'&&!r.data.session){if(message)message.textContent='가입 요청이 완료됐습니다. 이메일로 발송된 인증 링크를 클릭한 후 로그인해 주세요.';toast('인증 메일을 확인해 주세요.');return}
+  if(message)message.textContent='로그인되었습니다. 화면을 불러옵니다...';location.reload();
+ }catch(e){const msg=e?.message||'요청 중 오류가 발생했습니다.';if(message)message.textContent=msg;toast(msg)}
+ finally{loginBtn.disabled=false;signupBtn.disabled=false}
+}
 $('wsSwitch').onclick=workspaceMenu;$('newNote').onclick=createNote;$('emptyNew').onclick=createNote;$('deleteBtn').onclick=deleteCurrent;$('starBtn').onclick=toggleStar;$('shareBtn').onclick=shareSettings;$('search').oninput=renderList;$('newFolder').onclick=addFolder;document.querySelectorAll('.nav[data-view]').forEach(e=>e.onclick=()=>setView(e.dataset.view));$('modalBack').onclick=e=>{if(e.target===$('modalBack'))closeModal()};init();
 </script></body></html>
