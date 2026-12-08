@@ -1,4 +1,4 @@
--- TEAMNOTE v2.3: multi-workspace schema
+-- TEAMNOTE v2.4: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -87,6 +87,8 @@ create policy "members_delete_own_notes" on public.notes for delete to authentic
 -- 1) 문서 수정 시 보호 규칙
 --    - 작성자(owner_id)와 워크스페이스(workspace_id)는 바꿀 수 없음
 --    - 공유 설정(is_shared)은 작성자 또는 워크스페이스 owner/admin만 변경 가능
+-- 마지막으로 수정한 사람 (v2.4)
+alter table public.notes add column if not exists updated_by uuid default auth.uid() references auth.users(id) on delete set null;
 create or replace function public.guard_note_update()
 returns trigger language plpgsql security definer set search_path=public
 as $$ begin
@@ -102,6 +104,8 @@ as $$ begin
      and coalesce(public.workspace_role(old.workspace_id),'') not in ('owner','admin') then
     raise exception '공유 설정은 작성자나 관리자만 바꿀 수 있습니다.';
   end if;
+  new.updated_by := coalesce(auth.uid(), new.updated_by);
+  new.updated_at := now();  -- 저장 시각은 서버 기준 (기기마다 시계가 달라도 순서가 꼬이지 않게)
   return new;
 end $$;
 drop trigger if exists notes_guard_update on public.notes;
@@ -233,3 +237,11 @@ grant execute on function public.get_invite_info(uuid) to anon, authenticated;
 grant execute on function public.accept_invite(uuid) to authenticated;
 grant execute on function public.workspace_member_list(uuid) to authenticated;
 grant execute on function public.set_member_role(uuid, uuid, text) to authenticated;
+
+-- 5) 실시간 갱신 (v2.4): notes 변경을 Supabase Realtime으로 전달 (읽기 권한(RLS)이 그대로 적용됨)
+do $$ begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'notes') then
+    alter publication supabase_realtime add table public.notes;
+  end if;
+end $$;
