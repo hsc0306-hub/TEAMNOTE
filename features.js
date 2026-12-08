@@ -1,5 +1,5 @@
 // TEAMNOTE 부가 기능: DB 업데이트 확인, 버전 기록, 댓글, 사진·파일 첨부
-const REQUIRED_DB_VERSION = 5;
+const REQUIRED_DB_VERSION = 6;
 let dbVersion = null, commentsOpen = false, commentList = [], commentCounts = {}, showResolved = false, pendingQuote = '';
 const signedCache = {};
 const curNote = () => notes.find(n => n.id === selected);
@@ -19,12 +19,14 @@ function needDb() {
 }
 function showDbBanner(flash) {
   let b = $('dbBanner');
+  const host = staffMode ? $('staffing') : document.querySelector('main.editor');
+  if (b && b.parentNode !== host) { b.remove(); b = null; }
   if (!b) {
     b = document.createElement('div');
     b.id = 'dbBanner'; b.className = 'db-banner'; b.setAttribute('role', 'alert');
-    document.querySelector('main.editor').prepend(b);
+    host.prepend(b);
   }
-  b.innerHTML = `<div><b>데이터베이스 업데이트가 필요합니다.</b> 즐겨찾기·초대·댓글·버전 기록·첨부는 업데이트 후 사용할 수 있어요.
+  b.innerHTML = `<div><b>데이터베이스 업데이트가 필요합니다.</b> 즐겨찾기·초대·댓글·버전 기록·첨부·인력운영은 업데이트 후 사용할 수 있어요.
     <ol><li><a href="https://supabase.com/dashboard" target="_blank" rel="noopener">Supabase 대시보드</a>에서 TEAMNOTE 프로젝트를 엽니다.</li>
     <li>왼쪽 메뉴 <b>SQL Editor</b> → <b>New query</b>를 누릅니다.</li>
     <li><a href="${esc(UPDATE_SQL_URL)}" target="_blank" rel="noopener">supabase_update.sql</a> 내용을 전부 복사해 붙여넣고 <b>Run</b>을 누릅니다.</li>

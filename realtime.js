@@ -34,6 +34,10 @@ function connectChannel(ws, filter) {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('INSERT', p.new))
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('UPDATE', p.new))
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'note_comments' }, p => onCommentChange('DELETE', p.old))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_projects', filter }, () => onStaffChange())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_members', filter }, () => onStaffChange())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_assignments', filter }, () => onStaffChange())
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'staff_assignments' }, () => onStaffChange())
     .on('presence', { event: 'sync' }, () => { presenceState = rtChannel ? rtChannel.presenceState() : {}; renderPresence(); })
     .subscribe(status => {
       if (status !== 'SUBSCRIBED') return;

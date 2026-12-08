@@ -1,4 +1,4 @@
--- TEAMNOTE v2.5: multi-workspace schema
+-- TEAMNOTE v2.6: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -388,7 +388,100 @@ do $$ begin
   end if;
 end $$;
 
+-- 9) 인력운영 (v2.6): 프로젝트 · 직원 · 월별 배정
+--    워크스페이스 구성원은 열람, 소유자·관리자·편집자는 수정
+create table if not exists public.staff_projects (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  name text not null check (char_length(name) between 1 and 100),
+  category text not null default '',
+  start_date date,
+  end_date date,
+  period_note text not null default '',
+  color text not null default '#3977d5' check (color ~ '^#[0-9a-fA-F]{6}$'),
+  sort int not null default 0,
+  created_at timestamptz not null default now(),
+  unique (workspace_id, name)
+);
+create table if not exists public.staff_members (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  name text not null check (char_length(name) between 1 and 50),
+  home_project_id uuid references public.staff_projects(id) on delete set null,
+  duty text not null default '',
+  note text not null default '',
+  active boolean not null default true,
+  sort int not null default 0,
+  created_at timestamptz not null default now()
+);
+-- 배정: 프로젝트를 고르거나(project_id), 휴가·지원 같은 이름만 적을 수 있음(label). 월 단위(매월 1일로 저장)
+create table if not exists public.staff_assignments (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  member_id uuid not null references public.staff_members(id) on delete cascade,
+  project_id uuid references public.staff_projects(id) on delete set null,
+  label text not null default '',
+  start_month date not null,
+  end_month date not null,
+  status text not null default '확정' check (status in ('확정','예정')),
+  note text not null default '',
+  created_at timestamptz not null default now(),
+  check (end_month >= start_month),
+  check (project_id is not null or char_length(label) > 0)
+);
+create index if not exists staff_projects_ws_idx on public.staff_projects(workspace_id);
+create index if not exists staff_members_ws_idx on public.staff_members(workspace_id);
+create index if not exists staff_assignments_ws_idx on public.staff_assignments(workspace_id);
+create index if not exists staff_assignments_member_idx on public.staff_assignments(member_id);
+
+-- 다른 워크스페이스의 직원·프로젝트를 섞어 연결하지 못하게 확인
+create or replace function public.staff_check_workspace()
+returns trigger language plpgsql security definer set search_path=public
+as $$ begin
+  if tg_table_name = 'staff_members' then
+    if new.home_project_id is not null
+       and not exists (select 1 from public.staff_projects p where p.id = new.home_project_id and p.workspace_id = new.workspace_id) then
+      raise exception '같은 워크스페이스의 프로젝트만 소속으로 지정할 수 있습니다.';
+    end if;
+  end if;
+  if tg_table_name = 'staff_assignments' then
+    if not exists (select 1 from public.staff_members m where m.id = new.member_id and m.workspace_id = new.workspace_id) then
+      raise exception '같은 워크스페이스의 직원만 배정할 수 있습니다.';
+    end if;
+    if new.project_id is not null and not exists (select 1 from public.staff_projects p where p.id = new.project_id and p.workspace_id = new.workspace_id) then
+      raise exception '같은 워크스페이스의 프로젝트만 배정할 수 있습니다.';
+    end if;
+    new.start_month := date_trunc('month', new.start_month)::date;
+    new.end_month := date_trunc('month', new.end_month)::date;
+  end if;
+  return new;
+end $$;
+drop trigger if exists staff_members_check on public.staff_members;
+create trigger staff_members_check before insert or update on public.staff_members
+  for each row execute function public.staff_check_workspace();
+drop trigger if exists staff_assignments_check on public.staff_assignments;
+create trigger staff_assignments_check before insert or update on public.staff_assignments
+  for each row execute function public.staff_check_workspace();
+
+do $$ declare t text; begin
+  foreach t in array array['staff_projects','staff_members','staff_assignments'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists "staff_select_members" on public.%I', t);
+    execute format('create policy "staff_select_members" on public.%I for select to authenticated using (public.is_workspace_member(workspace_id))', t);
+    execute format('drop policy if exists "staff_insert_editors" on public.%I', t);
+    execute format('create policy "staff_insert_editors" on public.%I for insert to authenticated with check (public.workspace_role(workspace_id) in (''owner'',''admin'',''member''))', t);
+    execute format('drop policy if exists "staff_update_editors" on public.%I', t);
+    execute format('create policy "staff_update_editors" on public.%I for update to authenticated using (public.workspace_role(workspace_id) in (''owner'',''admin'',''member'')) with check (public.workspace_role(workspace_id) in (''owner'',''admin'',''member''))', t);
+    execute format('drop policy if exists "staff_delete_editors" on public.%I', t);
+    execute format('create policy "staff_delete_editors" on public.%I for delete to authenticated using (public.workspace_role(workspace_id) in (''owner'',''admin'',''member''))', t);
+    if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+       and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
+end $$;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 5 $$;
+returns int language sql immutable as $$ select 6 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;
