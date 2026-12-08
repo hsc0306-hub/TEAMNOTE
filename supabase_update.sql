@@ -1,4 +1,4 @@
--- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.7 누적)
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.8 누적)
 -- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
 -- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
 
@@ -420,7 +420,24 @@ grant select, insert, update, delete on table
 grant select on table public.note_versions to authenticated;  -- 버전은 자동 보관·되돌리기 함수로만 추가
 grant execute on function public.try_uuid(text) to authenticated;  -- 첨부 저장소 권한 검사에 사용
 
+-- 11) 워크스페이스 삭제 (v2.8): 소유자만, 이름을 정확히 입력해야 삭제. 문서·구성원·댓글·기록·초대·인력운영이 함께 삭제됨
+--     (첨부파일은 앱이 삭제 전에 저장소에서 먼저 지움)
+create or replace function public.delete_workspace(target_workspace uuid, confirm_name text)
+returns void language plpgsql security definer set search_path=public
+as $$ declare ws_name text; begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  select w.name into ws_name from public.workspaces w where w.id = target_workspace;
+  if ws_name is null then raise exception '워크스페이스를 찾을 수 없습니다.'; end if;
+  if coalesce(public.workspace_role(target_workspace), '') <> 'owner' then
+    raise exception '워크스페이스는 소유자만 삭제할 수 있습니다.';
+  end if;
+  if confirm_name is distinct from ws_name then raise exception '워크스페이스 이름이 일치하지 않습니다.'; end if;
+  delete from public.workspaces where id = target_workspace;
+end $$;
+revoke all on function public.delete_workspace(uuid, text) from public;
+grant execute on function public.delete_workspace(uuid, text) to authenticated;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 7 $$;
+returns int language sql immutable as $$ select 8 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

@@ -133,3 +133,66 @@ function copyText(t) {
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(t).then(done).catch(fallback); else fallback();
   function fallback() { const i = $('invLink'); if (i) { i.value = t; i.select(); } toast('링크를 선택했습니다. 길게 눌러(Ctrl+C) 복사하세요.'); }
 }
+
+/* ---------- 워크스페이스 삭제 (소유자만) ---------- */
+async function removeWorkspaceFiles(wsId) {
+  // 저장소 경로: <워크스페이스>/<문서>/<파일>. 볼 수 있는 문서의 첨부를 모두 지움
+  if (!sb) return 0;
+  let removed = 0;
+  try {
+    const { data: dirs } = await sb.storage.from('attachments').list(wsId, { limit: 1000 });
+    for (const d of (dirs || []).filter(x => x.name)) {
+      const dir = `${wsId}/${d.name}`;
+      const { data: files } = await sb.storage.from('attachments').list(dir, { limit: 1000 });
+      const paths = (files || []).filter(f => f.name && f.id !== null).map(f => `${dir}/${f.name}`);
+      if (paths.length) { const { error } = await sb.storage.from('attachments').remove(paths); if (!error) removed += paths.length; }
+    }
+  } catch (e) {}
+  return removed;
+}
+function openDeleteWorkspace() {
+  const ws = workspaces.find(w => w.id === activeWs);
+  if (!ws) return;
+  if (sb && ws.role !== 'owner') return toast('워크스페이스는 소유자만 삭제할 수 있습니다. 구성원은 구성원 · 초대에서 나가기를 이용하세요.');
+  if (sb && needDb()) return;
+  if (!sb && workspaces.length < 2) return toast('데모 모드에서는 마지막 워크스페이스를 삭제할 수 없습니다.');
+  const docs = notes.filter(n => n.workspace_id === ws.id).length;
+  openModal(`<h3>워크스페이스 삭제</h3>
+    <p><b>${esc(ws.name)}</b> 워크스페이스와 그 안의 모든 내용이 <b>영구히 삭제</b>되며 되돌릴 수 없습니다.</p>
+    <ul class="del-list"><li>문서 ${docs}개${sb ? '와 댓글·버전 기록·첨부파일' : ''}</li>${sb ? '<li>구성원 연결과 초대 링크 (다른 구성원도 더 이상 볼 수 없음)</li>' : ''}<li>인력운영 데이터 (프로젝트·직원·배정)</li></ul>
+    <p>필요한 내용이 있다면 먼저 인력운영 <b>백업 받기</b>나 문서 복사를 해 두세요.</p>
+    <label>확인을 위해 워크스페이스 이름 <b>${esc(ws.name)}</b>을(를) 입력하세요<input id="delWsName" autocomplete="off" aria-describedby="delWsHint"></label>
+    <small id="delWsHint" class="muted">이름이 정확히 같아야 삭제 버튼이 켜집니다.</small>
+    <div class="modal-actions"><button class="secondary" id="delWsCancel">취소</button><button class="danger-fill" id="delWsGo" disabled>영구 삭제</button></div>`);
+  $('delWsCancel').onclick = closeModal;
+  $('delWsName').oninput = () => { $('delWsGo').disabled = $('delWsName').value !== ws.name; };
+  $('delWsName').focus();
+  $('delWsGo').onclick = async () => {
+    if ($('delWsName').value !== ws.name) return;
+    $('delWsGo').disabled = true; $('delWsGo').textContent = '삭제 중...';
+    await flushSave();
+    const wsId = ws.id;
+    if (sb) {
+      const files = await removeWorkspaceFiles(wsId);
+      const { error } = await sb.rpc('delete_workspace', { target_workspace: wsId, confirm_name: ws.name });
+      if (error) { $('delWsGo').disabled = false; $('delWsGo').textContent = '영구 삭제'; return toast('삭제하지 못했습니다: ' + error.message); }
+      if (typeof stopRealtime === 'function') stopRealtime();
+      localStorage.removeItem(ACTIVE_KEY);
+      activeWs = null; selected = null; view = 'all';
+      await loadCloud();
+      toast(`${ws.name} 워크스페이스를 삭제했습니다.${files ? ` (첨부파일 ${files}개 정리)` : ''}`);
+    } else {
+      workspaces = workspaces.filter(w => w.id !== wsId);
+      notes = notes.filter(n => n.workspace_id !== wsId);
+      activeWs = workspaces[0].id; selected = null; view = 'all';
+      saveLocal();
+      toast(`${ws.name} 워크스페이스를 삭제했습니다.`);
+    }
+    // 이 워크스페이스에만 쓰던 브라우저 저장값 정리
+    ['teamnote_staff_' + wsId, 'teamnote_staff_view_' + wsId].forEach(k => localStorage.removeItem(k));
+    try { const f = JSON.parse(localStorage.getItem(FOLDER_KEY) || '{}'); delete f[wsId]; localStorage.setItem(FOLDER_KEY, JSON.stringify(f)); } catch (e) {}
+    closeModal();
+    if (typeof exitStaff === 'function') exitStaff();
+    renderAll();
+  };
+}
