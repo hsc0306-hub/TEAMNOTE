@@ -1,4 +1,4 @@
--- TEAMNOTE v2.1: multi-workspace schema
+-- TEAMNOTE v2.2: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -111,5 +111,23 @@ end $$;
 drop trigger if exists notes_guard_update on public.notes;
 create trigger notes_guard_update before update on public.notes
   for each row execute function public.guard_note_update();
+
+-- 3) 즐겨찾기를 계정별로 저장 (v2.2)
+create table if not exists public.note_stars (
+  note_id uuid not null references public.notes(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key(note_id,user_id)
+);
+create index if not exists note_stars_user_idx on public.note_stars(user_id);
+alter table public.note_stars enable row level security;
+drop policy if exists "stars_select_own" on public.note_stars;
+create policy "stars_select_own" on public.note_stars for select to authenticated using (user_id=auth.uid());
+-- 내가 볼 수 있는 문서에만 별표 가능 (notes 테이블의 읽기 권한이 그대로 적용됨)
+drop policy if exists "stars_insert_own" on public.note_stars;
+create policy "stars_insert_own" on public.note_stars for insert to authenticated
+  with check (user_id=auth.uid() and exists(select 1 from public.notes n where n.id=note_id));
+drop policy if exists "stars_delete_own" on public.note_stars;
+create policy "stars_delete_own" on public.note_stars for delete to authenticated using (user_id=auth.uid());
 
 -- 초대 기능은 다음 버전에서 초대 토큰/만료/수락 절차를 별도로 추가하세요.
