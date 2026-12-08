@@ -31,3 +31,19 @@
 현재 v2는 멀티 워크스페이스 생성/전환과 공간별 문서 분리를 구현한 MVP입니다. 클라우드 사용 시 `create_workspace` RPC가 공간과 소유자 멤버십을 함께 생성합니다.
 
 아직 완성되지 않은 팀 협업 기능: 이메일 초대/초대 수락, 역할별 관리 UI, 실시간 공동 편집, 댓글, 첨부파일, 문서 버전 이력. 공유 토글은 DB에 저장되지만 실제 구성원 초대/공유 링크 발급 기능은 다음 단계입니다. 실제 운영 전 RLS와 권한 정책을 별도 테스트해야 합니다.
+
+## 카카오 로그인 설정 (Supabase Auth)
+1. Kakao Developers에서 앱을 생성하거나 기존 앱을 선택합니다.
+2. 앱 > 플랫폼 키 > REST API 키에서 REST API 키를 확인합니다.
+3. Supabase Dashboard > Authentication > Sign In / Providers > Kakao에서 Callback URL을 복사합니다.
+4. Kakao Developers의 REST API 키 설정에서 Kakao Login Redirect URI에 위 Supabase Callback URL을 등록합니다.
+5. Kakao Developers > 제품 설정 > 카카오 로그인 > 일반에서 카카오 로그인을 ON으로 설정합니다.
+6. Kakao Developers > 제품 설정 > 카카오 로그인 > 보안에서 Client Secret을 활성화하고 값을 복사합니다.
+7. Supabase > Authentication > Sign In / Providers > Kakao에서 Kakao를 ON으로 하고 Client ID(REST API 키)와 Client Secret을 입력해 저장합니다.
+8. Supabase > Authentication > URL Configuration의 Redirect URLs에 GitHub Pages 주소(예: https://계정.github.io/TEAMNOTE/)를 등록합니다.
+9. 배포한 TEAMNOTE의 로그인 화면에서 '카카오로 시작하기'를 눌러 테스트합니다.
+
+카카오 이메일 동의 항목은 앱의 권한 상태에 따라 제공되지 않을 수 있습니다. 이메일을 받지 못하는 앱이라면 Supabase Kakao Provider의 이메일 없는 사용자 허용 옵션을 검토하세요. Client Secret은 Supabase 설정에만 입력하고 HTML/JavaScript에 넣지 마세요.
+
+## 팀 협업 기능 다음 개발 단계
+현재 공유 설정은 문서의 is_shared 값만 저장하며 실제 초대/권한 UI는 아직 구현되어 있지 않습니다. 다음 단계에서 초대 테이블(초대 이메일, 워크스페이스, 역할, 만료일, 토큰), 초대 수락 처리, 멤버 관리 화면, 역할별 RLS 정책을 추가해야 합니다. 이후 Supabase Realtime을 연결해 같은 워크스페이스의 문서 변경을 다른 접속자에게 전달합니다. 실시간 공동 편집(동시 커서/충돌 없는 편집)은 단순 DB 변경 알림보다 복잡하므로 먼저 실시간 목록/문서 갱신을 구현하고 별도 단계로 진행합니다.
