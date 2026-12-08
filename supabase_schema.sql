@@ -1,4 +1,4 @@
--- TEAMNOTE v2.11: multi-workspace schema
+-- TEAMNOTE v2.12: multi-workspace schema
 -- Supabase SQL Editor에서 새 프로젝트에 전체 실행하세요.
 create extension if not exists pgcrypto;
 
@@ -847,7 +847,269 @@ as $$ select r.id,
   where r.workspace_id = target_workspace and public.can_access_room(r.id)
   group by r.id $$;
 
+-- 15) 알림 (v2.12)
+--   notification_prefs : 사람마다 받을 알림 종류 (기본은 모두 켬)
+--   push_subscriptions : 기기별 푸시 구독 (앱을 닫아도 오는 알림)
+--   push_outbox        : 보낼 알림 대기열. 받는 사람은 DB가 계산하고, 발송 함수(teamnote-push)가 꺼내서 보냄
+create table if not exists public.notification_prefs (
+  user_id uuid primary key default auth.uid() references auth.users(id) on delete cascade,
+  chat_dm boolean not null default true,
+  chat_mention boolean not null default true,
+  chat_group boolean not null default true,
+  new_note boolean not null default true,
+  note_comment boolean not null default true,
+  updated_at timestamptz not null default now()
+);
+alter table public.notification_prefs enable row level security;
+drop policy if exists "notif_prefs_own" on public.notification_prefs;
+create policy "notif_prefs_own" on public.notification_prefs for all to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+grant select, insert, update on table public.notification_prefs to authenticated;
+
+create table if not exists public.push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  endpoint text not null unique check (endpoint like 'https://%' and char_length(endpoint) <= 1000),
+  p256dh text not null check (char_length(p256dh) <= 200),
+  auth text not null check (char_length(auth) <= 100),
+  user_agent text not null default '',
+  created_at timestamptz not null default now()
+);
+create index if not exists push_subscriptions_user_idx on public.push_subscriptions(user_id);
+alter table public.push_subscriptions enable row level security;
+drop policy if exists "push_subs_own_select" on public.push_subscriptions;
+create policy "push_subs_own_select" on public.push_subscriptions for select to authenticated using (user_id = auth.uid());
+grant select on table public.push_subscriptions to authenticated;
+
+create table if not exists public.push_outbox (
+  id bigserial primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  title text not null,
+  body text not null default '',
+  url text not null default './',
+  tag text not null default '',
+  status text not null default 'pending' check (status in ('pending','sending')),
+  attempts int not null default 0,
+  created_at timestamptz not null default now()
+);
+alter table public.push_outbox enable row level security;   -- 정책 없음: 앱에서는 볼 수 없고 발송 함수(service_role)만 다룸
+
+-- 발송 함수 주소와 푸시 키(VAPID)는 앱에 노출되지 않는 별도 스키마에 보관
+create schema if not exists teamnote_private;
+revoke all on schema teamnote_private from public;
+create table if not exists teamnote_private.settings (key text primary key, value text not null);
+revoke all on table teamnote_private.settings from public;
+-- 이 프로젝트의 발송 함수 주소 (다른 Supabase 프로젝트에 설치하면 주소를 바꾸세요)
+insert into teamnote_private.settings(key, value) values
+  ('push_function_url', 'https://ngsaedckdxotsruizccd.supabase.co/functions/v1/teamnote-push'),
+  ('vapid_subject', 'https://hsc0306-hub.github.io/TEAMNOTE/')
+  on conflict (key) do nothing;
+
+-- 발송 함수를 DB에서 바로 부르기 위한 확장 (없으면 알림이 대기열에 쌓였다가 다음 호출 때 나감)
+do $$ begin
+  create extension if not exists pg_net with schema extensions;
+exception when others then
+  raise notice 'pg_net 확장을 켜지 못했습니다: %', sqlerrm;
+end $$;
+
+-- 도우미: 표시 이름, 알림 설정, 구독 여부, 대기열 넣기, 발송 함수 깨우기
+create or replace function public.teamnote_display_name(target_user uuid)
+returns text language sql stable security definer set search_path=public
+as $$ select coalesce(nullif(u.raw_user_meta_data->>'full_name',''), nullif(u.raw_user_meta_data->>'name',''),
+    nullif(u.raw_user_meta_data->>'nickname',''), nullif(split_part(u.email,'@',1),''), '구성원')
+  from auth.users u where u.id = target_user $$;
+create or replace function public.teamnote_pref(target_user uuid, kind text)
+returns boolean language sql stable security definer set search_path=public
+as $$ select coalesce((select case kind
+    when 'chat_dm' then p.chat_dm when 'chat_mention' then p.chat_mention when 'chat_group' then p.chat_group
+    when 'new_note' then p.new_note when 'note_comment' then p.note_comment end
+  from public.notification_prefs p where p.user_id = target_user), true) $$;
+create or replace function public.teamnote_enqueue_push(target_user uuid, p_title text, p_body text, p_url text, p_tag text)
+returns boolean language plpgsql security definer set search_path=public
+as $$ begin
+  if not exists (select 1 from public.push_subscriptions s where s.user_id = target_user) then return false; end if;
+  insert into public.push_outbox(user_id, title, body, url, tag)
+    values (target_user, left(p_title, 80), left(coalesce(p_body, ''), 180), p_url, left(coalesce(p_tag, ''), 60));
+  return true;
+end $$;
+create or replace function public.teamnote_kick_push()
+returns void language plpgsql security definer set search_path=public
+as $$ declare u text; begin
+  select value into u from teamnote_private.settings where key = 'push_function_url';
+  if u is null or u = '' then return; end if;
+  begin
+    perform net.http_post(url := u, body := '{}'::jsonb, headers := '{"Content-Type":"application/json"}'::jsonb, timeout_milliseconds := 5000);
+  exception when others then null;   -- 확장이 없거나 일시 오류여도 글·메시지 저장은 그대로 진행
+  end;
+end $$;
+-- 채팅 미리보기: <@id> → @이름, <#id> → #문서, 첨부만 있으면 안내 문구
+create or replace function public.teamnote_chat_preview(p_body text, p_attachments jsonb)
+returns text language plpgsql stable security definer set search_path=public
+as $$ declare b text := coalesce(p_body, ''); m text; begin
+  for m in select distinct (regexp_matches(b, '<@([0-9a-f-]{36})>', 'g'))[1] loop
+    b := replace(b, '<@' || m || '>', '@' || coalesce(public.teamnote_display_name(m::uuid), '구성원'));
+  end loop;
+  b := regexp_replace(b, '<#[0-9a-f-]{36}>', '#문서', 'g');
+  b := btrim(regexp_replace(b, '\s+', ' ', 'g'));
+  if b = '' and jsonb_array_length(coalesce(p_attachments, '[]'::jsonb)) > 0 then b := '사진·파일을 보냈습니다'; end if;
+  return left(b, 160);
+end $$;
+
+-- 채팅: 1:1·그룹은 참여자에게, 전체 대화방은 멘션된 사람에게
+create or replace function public.teamnote_push_chat()
+returns trigger language plpgsql security definer set search_path=public
+as $$ declare r public.chat_rooms%rowtype; who text; ws_name text; preview text; link text; uid uuid; mentioned boolean; queued boolean := false; begin
+  select * into r from public.chat_rooms where id = new.room_id;
+  if r.id is null then return null; end if;
+  who := public.teamnote_display_name(new.author_id);
+  select name into ws_name from public.workspaces where id = new.workspace_id;
+  preview := public.teamnote_chat_preview(new.body, new.attachments);
+  link := '?open=chat:' || new.room_id || '&ws=' || new.workspace_id;
+  if r.kind in ('dm','group') then
+    for uid in select cm.user_id from public.chat_room_members cm
+        join public.workspace_members wm on wm.workspace_id = r.workspace_id and wm.user_id = cm.user_id
+        where cm.room_id = r.id and cm.user_id <> new.author_id loop
+      mentioned := uid = any(new.mentions);
+      if (r.kind = 'dm' and public.teamnote_pref(uid, 'chat_dm'))
+         or (r.kind = 'group' and public.teamnote_pref(uid, 'chat_group'))
+         or (mentioned and public.teamnote_pref(uid, 'chat_mention')) then
+        if r.kind = 'dm' then
+          queued := public.teamnote_enqueue_push(uid, who, preview, link, 'chat-' || r.id) or queued;
+        else
+          queued := public.teamnote_enqueue_push(uid, r.name, who || (case when mentioned then '님이 멘션: ' else ': ' end) || preview, link, 'chat-' || r.id) or queued;
+        end if;
+      end if;
+    end loop;
+  else
+    for uid in select distinct x from unnest(new.mentions) x
+        where x <> new.author_id and exists (select 1 from public.workspace_members wm where wm.workspace_id = r.workspace_id and wm.user_id = x) loop
+      if public.teamnote_pref(uid, 'chat_mention') then
+        queued := public.teamnote_enqueue_push(uid, coalesce(ws_name, 'TEAMNOTE') || ' · 전체 대화방', who || '님이 멘션: ' || preview, link, 'chat-' || r.id) or queued;
+      end if;
+    end loop;
+  end if;
+  if queued then perform public.teamnote_kick_push(); end if;
+  return null;
+end $$;
+drop trigger if exists chat_messages_push on public.chat_messages;
+create trigger chat_messages_push after insert on public.chat_messages
+  for each row execute function public.teamnote_push_chat();
+
+-- 새 글: 공유 문서에 처음으로 제목이 붙을 때(또는 공유로 바뀔 때) 작성자를 뺀 구성원에게
+create or replace function public.teamnote_push_note()
+returns trigger language plpgsql security definer set search_path=public
+as $$ declare ws_name text; who text; uid uuid; queued boolean := false; real_new boolean; real_old boolean; begin
+  real_new := new.is_shared and btrim(coalesce(new.title, '')) not in ('', '새 문서', '제목 없음');
+  if not real_new then return null; end if;
+  if tg_op = 'UPDATE' then
+    real_old := old.is_shared and btrim(coalesce(old.title, '')) not in ('', '새 문서', '제목 없음');
+    if real_old then return null; end if;   -- 이미 알린 글은 다시 알리지 않음
+  end if;
+  select name into ws_name from public.workspaces where id = new.workspace_id;
+  who := public.teamnote_display_name(new.owner_id);
+  for uid in select wm.user_id from public.workspace_members wm where wm.workspace_id = new.workspace_id and wm.user_id <> new.owner_id loop
+    if public.teamnote_pref(uid, 'new_note') then
+      queued := public.teamnote_enqueue_push(uid, coalesce(ws_name, 'TEAMNOTE') || ' · 새 글', who || ': ' || btrim(new.title),
+        '?open=note:' || new.id || '&ws=' || new.workspace_id, 'note-' || new.id) or queued;
+    end if;
+  end loop;
+  if queued then perform public.teamnote_kick_push(); end if;
+  return null;
+end $$;
+drop trigger if exists notes_push on public.notes;
+create trigger notes_push after insert or update of title, is_shared on public.notes
+  for each row execute function public.teamnote_push_note();
+
+-- 내 글에 댓글: 글쓴이에게
+create or replace function public.teamnote_push_comment()
+returns trigger language plpgsql security definer set search_path=public
+as $$ declare n public.notes%rowtype; begin
+  select * into n from public.notes where id = new.note_id;
+  if n.id is null or n.owner_id = new.author_id or not public.teamnote_pref(n.owner_id, 'note_comment') then return null; end if;
+  if public.teamnote_enqueue_push(n.owner_id, '내 글에 새 댓글',
+       public.teamnote_display_name(new.author_id) || ' · 「' || left(coalesce(nullif(btrim(n.title), ''), '제목 없음'), 30) || '」: ' || btrim(new.body),
+       '?open=note:' || n.id || '&ws=' || n.workspace_id, 'comment-' || n.id) then
+    perform public.teamnote_kick_push();
+  end if;
+  return null;
+end $$;
+drop trigger if exists note_comments_push on public.note_comments;
+create trigger note_comments_push after insert on public.note_comments
+  for each row execute function public.teamnote_push_comment();
+
+-- 앱에서 부르는 함수: 이 기기 구독 저장·삭제, 공개 키 받기, 테스트 알림
+create or replace function public.save_push_subscription(p_endpoint text, p_p256dh text, p_auth text, p_user_agent text)
+returns void language plpgsql security definer set search_path=public
+as $$ begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  -- 같은 기기에서 다른 계정으로 바꿔 로그인하면 이전 계정 구독은 지움 (남의 알림이 오지 않게)
+  delete from public.push_subscriptions where endpoint = p_endpoint;
+  insert into public.push_subscriptions(user_id, endpoint, p256dh, auth, user_agent)
+    values (auth.uid(), p_endpoint, p_p256dh, p_auth, left(coalesce(p_user_agent, ''), 200));
+end $$;
+create or replace function public.remove_push_subscription(p_endpoint text)
+returns void language sql security definer set search_path=public
+as $$ delete from public.push_subscriptions where endpoint = p_endpoint and user_id = auth.uid() $$;
+create or replace function public.get_push_public_key()
+returns text language sql stable security definer set search_path=public
+as $$ select value from teamnote_private.settings where key = 'vapid_public' $$;
+create or replace function public.send_test_push()
+returns int language plpgsql security definer set search_path=public
+as $$ declare n int; begin
+  select count(*) into n from public.push_subscriptions where user_id = auth.uid();
+  if n > 0 then
+    perform public.teamnote_enqueue_push(auth.uid(), 'TEAMNOTE 테스트 알림', '알림이 잘 도착했습니다. 이 기기에서 푸시를 받을 수 있어요.', './', 'test');
+    perform public.teamnote_kick_push();
+  end if;
+  return n;
+end $$;
+
+-- 발송 함수(service_role)만 부르는 함수: 키 보관, 대기열 꺼내기·정리, 구독 조회·삭제
+create or replace function public.push_settings_get()
+returns table(key text, value text) language sql stable security definer set search_path=public
+as $$ select s.key, s.value from teamnote_private.settings s $$;
+create or replace function public.push_settings_init(p_key text, p_value text)
+returns void language sql security definer set search_path=public
+as $$ insert into teamnote_private.settings(key, value) values (p_key, p_value) on conflict (key) do nothing $$;
+create or replace function public.push_claim(max_rows int)
+returns setof public.push_outbox language plpgsql security definer set search_path=public
+as $$ begin
+  delete from public.push_outbox where created_at < now() - interval '2 days';
+  return query update public.push_outbox o set status = 'sending', attempts = o.attempts + 1
+    where o.id in (select x.id from public.push_outbox x
+      where x.status = 'pending' or (x.status = 'sending' and x.attempts < 3 and x.created_at < now() - interval '2 minutes')
+      order by x.id limit greatest(1, least(max_rows, 500)) for update skip locked)
+    returning o.*;
+end $$;
+create or replace function public.push_done(ids bigint[])
+returns void language sql security definer set search_path=public
+as $$ delete from public.push_outbox where id = any(ids) $$;
+create or replace function public.push_subscriptions_for(uids uuid[])
+returns setof public.push_subscriptions language sql stable security definer set search_path=public
+as $$ select * from public.push_subscriptions where user_id = any(uids) $$;
+create or replace function public.push_drop_subscription(target_endpoint text)
+returns void language sql security definer set search_path=public
+as $$ delete from public.push_subscriptions where endpoint = target_endpoint $$;
+
+do $$ declare f text; begin
+  foreach f in array array[
+    'teamnote_display_name(uuid)','teamnote_pref(uuid, text)','teamnote_enqueue_push(uuid, text, text, text, text)','teamnote_kick_push()',
+    'teamnote_chat_preview(text, jsonb)','save_push_subscription(text, text, text, text)','remove_push_subscription(text)',
+    'get_push_public_key()','send_test_push()','push_settings_get()','push_settings_init(text, text)','push_claim(int)',
+    'push_done(bigint[])','push_subscriptions_for(uuid[])','push_drop_subscription(text)'] loop
+    execute 'revoke all on function public.' || f || ' from public, anon, authenticated';
+  end loop;
+  foreach f in array array['save_push_subscription(text, text, text, text)','remove_push_subscription(text)','get_push_public_key()','send_test_push()'] loop
+    execute 'grant execute on function public.' || f || ' to authenticated';
+  end loop;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    foreach f in array array['push_settings_get()','push_settings_init(text, text)','push_claim(int)','push_done(bigint[])','push_subscriptions_for(uuid[])','push_drop_subscription(text)'] loop
+      execute 'grant execute on function public.' || f || ' to service_role';
+    end loop;
+  end if;
+end $$;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 11 $$;
+returns int language sql immutable as $$ select 12 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

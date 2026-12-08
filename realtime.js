@@ -81,10 +81,12 @@ function applyRemote(row) {
   const n = notes.find(x => x.id === row.id);
   if (!n) {
     if (row.id === deletingId) return;
+    if (typeof notifyNewNote === 'function') notifyNewNote(row);
     notes.unshift({ ...row, is_starred: false, _base: row.updated_at });
     renderFolders(); renderList();
     return;
   }
+  if (typeof notifyNewNote === 'function') notifyNewNote(row, n.title, n.is_shared);
   n.is_shared = row.is_shared; n.owner_id = row.owner_id;
   // 이미 갖고 있는 것보다 오래된 소식이면 무시
   if (Date.parse(row.updated_at) <= Date.parse(n.updated_at)) { renderList(); return; }

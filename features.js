@@ -1,5 +1,5 @@
 // TEAMNOTE 부가 기능: DB 업데이트 확인, 버전 기록, 댓글, 사진·파일 첨부
-const REQUIRED_DB_VERSION = 11;
+const REQUIRED_DB_VERSION = 12;
 let dbVersion = null, commentsOpen = false, commentList = [], commentCounts = {}, showResolved = false, pendingQuote = '';
 const signedCache = {};
 const curNote = () => notes.find(n => n.id === selected);
@@ -169,6 +169,7 @@ async function postComment() {
 // 실시간으로 들어온 댓글 변경
 function onCommentChange(type, row) {
   if (!row) return;
+  if (type === 'INSERT' && typeof notifyComment === 'function') notifyComment(row);
   if (type === 'DELETE') {
     const had = commentList.some(c => c.id === row.id);
     commentList = commentList.filter(c => c.id !== row.id);

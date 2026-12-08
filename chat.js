@@ -1,7 +1,7 @@
 // TEAMNOTE 채팅: 워크스페이스 전체 대화방 + 1:1 대화
 // 안 읽은 표시, 사진·파일, @멘션·#문서 링크, 수정·삭제, 실시간 수신
 let chatMode = false, chatRooms = [], chatRoomId = null, chatMsgs = [], chatHasMore = false, chatUnread = {};
-let chatRoomKinds = {}, chatPending = [], chatRefs = [], chatAc = null, chatReadTimer = null, chatLoadingOlder = false;
+let chatRoomKinds = {}, chatRoomNames = {}, chatPending = [], chatRefs = [], chatAc = null, chatReadTimer = null, chatLoadingOlder = false;
 const CHAT_PAGE = 50;
 const TOKEN_RE = /<@([\w-]{1,64})>|<#([\w-]{1,64})>/g;
 const URL_RE = /https?:\/\/[^\s<>"']+/g;
@@ -68,9 +68,9 @@ async function loadRooms() {
 async function loadChatUnread() {
   chatUnread = {};
   if (!sb || dbVersion === null || dbVersion < REQUIRED_DB_VERSION) { updateChatBadge(); return; }
-  const [{ data }, { data: kinds }] = await Promise.all([sb.rpc('chat_unread_counts', { target_workspace: activeWs }), sb.from('chat_rooms').select('id,kind').eq('workspace_id', activeWs)]);
+  const [{ data }, { data: kinds }] = await Promise.all([sb.rpc('chat_unread_counts', { target_workspace: activeWs }), sb.from('chat_rooms').select('id,kind,name').eq('workspace_id', activeWs)]);
   (data || []).forEach(r => { chatUnread[r.room_id] = { unread: r.unread, mentions: r.mentions }; });
-  chatRoomKinds = {}; (kinds || []).forEach(r => { chatRoomKinds[r.id] = r.kind; });
+  chatRoomKinds = {}; chatRoomNames = {}; (kinds || []).forEach(r => { chatRoomKinds[r.id] = r.kind; chatRoomNames[r.id] = r.name; });
   updateChatBadge();
 }
 function updateChatBadge() {
@@ -451,6 +451,10 @@ async function deleteMsg(id) {
 function onChatMessage(type, row) {
   if (!row || row.workspace_id !== activeWs) return;
   const mine = row.author_id === user?.id;
+  if (type === 'INSERT' && !mine && !row.deleted_at && typeof notifyChat === 'function') {
+    const r = chatRooms.find(x => x.id === row.room_id);
+    notifyChat(row, r?.kind || chatRoomKinds[row.room_id] || 'dm', r?.name || chatRoomNames[row.room_id]);
+  }
   if (chatMode && row.room_id === chatRoomId) {
     const i = chatMsgs.findIndex(m => m.id === row.id);
     if (i >= 0) chatMsgs[i] = row; else if (type === 'INSERT') chatMsgs.push(row);
