@@ -132,13 +132,61 @@ function effective(m, ym) {
   return [{ key: 'none', name: '미배정' }];
 }
 
+/* ---------- 필터 · 열 너비 ---------- */
+let staffFilter = { q: '', proj: '', cat: '', dept: '' };
+const STAFF_COLS_KEY = 'teamnote_staff_cols';
+const staffCols = () => { let c = {}; try { c = JSON.parse(localStorage.getItem(STAFF_COLS_KEY) || '{}'); } catch (e) {} return { period: 170, pnote: 220, memo: 190, showNote: true, ...c }; };
+const saveStaffCols = c => { try { localStorage.setItem(STAFF_COLS_KEY, JSON.stringify(c)); } catch (e) {} };
+const projDates = p => (p.start_date || p.end_date) ? `${fmtDay(p.start_date)} ~ ${fmtDay(p.end_date)}`.replace(/^ ~ /, '~ ') : '';
+const staffFiltered = () => !!(staffFilter.q.trim() || staffFilter.proj || staffFilter.cat || staffFilter.dept);
+// 열 머리글 오른쪽 끝을 끌어 너비 조절 (더블클릭하면 기본 너비)
+function bindColResize(box) {
+  const DEF = { period: 170, pnote: 220, memo: 190 };
+  box.querySelectorAll('.col-grip').forEach(g => {
+    const key = g.dataset.col;
+    g.onpointerdown = e => {
+      e.preventDefault(); e.stopPropagation();
+      const th = g.parentElement, startX = e.clientX, startW = th.getBoundingClientRect().width;
+      g.setPointerCapture(e.pointerId); document.body.classList.add('col-resizing');
+      const move = ev => { const w = Math.max(60, Math.min(700, Math.round(startW + ev.clientX - startX))); box.style.setProperty('--w-' + key, w + 'px'); };
+      const up = ev => {
+        g.releasePointerCapture(e.pointerId); document.body.classList.remove('col-resizing');
+        g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up);
+        const w = parseInt(getComputedStyle(box).getPropertyValue('--w-' + key)) || startW;
+        saveStaffCols({ ...staffCols(), [key]: w });
+      };
+      g.addEventListener('pointermove', move); g.addEventListener('pointerup', up);
+    };
+    g.ondblclick = e => { e.stopPropagation(); box.style.setProperty('--w-' + key, DEF[key] + 'px'); saveStaffCols({ ...staffCols(), [key]: DEF[key] }); };
+    g.onkeydown = e => {   // 키보드로도 조절 (← →)
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const w = Math.max(60, Math.min(700, (parseInt(getComputedStyle(box).getPropertyValue('--w-' + key)) || DEF[key]) + (e.key === 'ArrowRight' ? 20 : -20)));
+      box.style.setProperty('--w-' + key, w + 'px'); saveStaffCols({ ...staffCols(), [key]: w });
+    };
+  });
+}
+const grip = (key, label) => `<span class="col-grip" data-col="${key}" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${label} 열 너비 조절 (← →, 더블클릭하면 기본 너비)" title="끌어서 너비 조절 · 더블클릭하면 기본 너비"></span>`;
+
 /* ---------- 그리기 ---------- */
 function renderStaff() {
   const box = $('staffing');
   if (!box || !staffMode) return;
   if (staffTab() === 'people') return renderPeople(box);
   const v = staffView(), months = Array.from({ length: v.len }, (_, i) => ymAdd(v.start, i)), nowYm = ymOf(new Date());
-  const edit = canEditStaff(), projects = sortedProjects(), active = staffData.members.filter(m => m.active);
+  const edit = canEditStaff(), allProjects = sortedProjects(), active0 = staffData.members.filter(m => m.active);
+  const F = staffFilter, q = F.q.trim().toLowerCase(), cols = staffCols();
+  const has = (...vals) => vals.some(x => String(x || '').toLowerCase().includes(q));
+  const projPass = p => (!F.cat || (p.category || '') === F.cat) && (!F.proj || p.id === F.proj);
+  // 직원: 부서·검색어(이름·직위·업무·비고·기본 소속·그 기간 배정 이름)·프로젝트(기본 소속이거나 그 기간에 배정)
+  const memberPass = m => (!F.dept || (m.department || '') === F.dept)
+    && (!q || has(m.name, m.position_title, m.department, m.duty, m.note, projById(m.home_project_id)?.name)
+        || months.some(ym => memberAsg(m.id, ym).some(a => has(asgName(a)))))
+    && (!F.proj || m.home_project_id === F.proj || months.some(ym => memberAsg(m.id, ym).some(a => a.project_id === F.proj)))
+    && (!F.cat || (projById(m.home_project_id)?.category || '') === F.cat || months.some(ym => memberAsg(m.id, ym).some(a => (projById(a.project_id)?.category || '') === F.cat)));
+  const active = active0.filter(memberPass);
+  const linked = p => active.some(m => m.home_project_id === p.id || months.some(ym => memberAsg(m.id, ym).some(a => a.project_id === p.id)));
+  const projects = allProjects.filter(p => projPass(p) && (!(q || F.dept) || (q && has(p.name, p.period_note)) || linked(p)));
   const years = []; months.forEach(ym => { const y = ym.slice(0, 4); const last = years[years.length - 1]; if (last && last.y === y) last.n++; else years.push({ y, n: 1 }); });
   const monthHead = (extra) => `<tr>${extra}${years.map(y => `<th colspan="${y.n}" class="st-year">${y.y}년</th>`).join('')}</tr>`;
   const monthRow = (extra) => `<tr>${extra}${months.map(ym => `<th class="st-month ${ym === nowYm ? 'now' : ''}" scope="col">${ymLabel(ym)}</th>`).join('')}</tr>`;
@@ -150,18 +198,24 @@ function renderStaff() {
     if (e.key.startsWith('l:') || e.key === 'none') labelRows[e.key] = e.name;
   })));
   const homeCount = pid => active.filter(m => m.home_project_id === pid && employed(m, nowYm)).length;
-  const sumRow = (key, nameCell, cat, period, home) => `<tr>${nameCell}<td>${esc(cat)}</td><td class="st-period">${esc(period)}</td><td class="num">${home}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${counts[key]?.[ym] || ''}</td>`).join('')}</tr>`;
-  const sumBody = projects.map(p => sumRow('p:' + p.id, `<th scope="row"><button class="st-link" data-proj="${esc(p.id)}"><span class="dot" style="background:${esc(p.color)}"></span>${esc(p.name)}</button>${projInUse(p) ? '' : '<span class="st-unused">미사용</span>'}</th>`, p.category, projPeriod(p), homeCount(p.id) || ''))
-    .concat(Object.entries(labelRows).map(([k, n]) => sumRow(k, `<th scope="row"><span class="dot" style="background:${k === 'none' ? '#98a2b3' : hashColor(n)}"></span>${esc(n)}</th>`, k === 'none' ? '소속 없음·프로젝트 기간 밖' : '직접 입력', '', ''))).join('');
-  const total = `<tr class="st-total"><th scope="row">합계</th><td></td><td></td><td class="num">${active.filter(m => employed(m, nowYm)).length}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${active.filter(m => employed(m, ym)).length}</td>`).join('')}</tr>`;
+  const sumRow = (key, nameCell, cat, period, pnote, home) => `<tr>${nameCell}<td>${esc(cat)}</td><td class="st-period" title="${esc(period)}">${esc(period)}</td>${cols.showNote ? `<td class="st-pnote" title="${esc(pnote)}">${esc(pnote)}</td>` : ''}<td class="num">${home}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${counts[key]?.[ym] || ''}</td>`).join('')}</tr>`;
+  const sumBody = projects.map(p => sumRow('p:' + p.id, `<th scope="row"><button class="st-link" data-proj="${esc(p.id)}"><span class="dot" style="background:${esc(p.color)}"></span>${esc(p.name)}</button>${projInUse(p) ? '' : '<span class="st-unused">미사용</span>'}</th>`, p.category, projDates(p), p.period_note || '', homeCount(p.id) || ''))
+    .concat(Object.entries(labelRows).map(([k, n]) => sumRow(k, `<th scope="row"><span class="dot" style="background:${k === 'none' ? '#98a2b3' : hashColor(n)}"></span>${esc(n)}</th>`, k === 'none' ? '소속 없음·프로젝트 기간 밖' : '직접 입력', '', '', ''))).join('');
+  const total = `<tr class="st-total"><th scope="row">합계${staffFiltered() ? ' <small>(필터)</small>' : ''}</th><td></td><td></td>${cols.showNote ? '<td></td>' : ''}<td class="num">${active.filter(m => employed(m, nowYm)).length}</td>${months.map(ym => `<td class="num ${ym === nowYm ? 'now' : ''}">${active.filter(m => employed(m, ym)).length}</td>`).join('')}</tr>`;
 
   // 직원별 월간 배정 (기본 소속별로 묶음)
-  const shown = staffData.members.filter(m => months.some(ym => employed(m, ym)));
-  const hiddenProj = projects.filter(p => !projInUse(p));
-  const groups = projects.filter(projInUse).map(p => ({ p, list: sortedMembers(shown.filter(m => m.home_project_id === p.id)) })).filter(g => g.list.length);
-  const orphans = sortedMembers(shown.filter(m => !m.home_project_id || !projById(m.home_project_id)));
-  if (orphans.length) groups.push({ p: null, list: orphans });
-  const cols = 3 + months.length;
+  const shown = staffData.members.filter(m => months.some(ym => employed(m, ym)) && memberPass(m));
+  const hiddenProj = allProjects.filter(p => !projInUse(p));
+  let groups;
+  if (F.proj && projById(F.proj)) {   // 프로젝트를 고르면 그 프로젝트 소속 + 그 기간에 배정된 직원을 한 묶음으로
+    groups = [{ p: projById(F.proj), list: sortedMembers(shown) }].filter(g => g.list.length);
+  } else {
+    groups = allProjects.filter(p => projInUse(p) && projPass(p)).map(p => ({ p, list: sortedMembers(shown.filter(m => m.home_project_id === p.id)) })).filter(g => g.list.length);
+    const orphans = sortedMembers(shown.filter(m => !m.home_project_id || !projById(m.home_project_id) || (F.cat && (projById(m.home_project_id)?.category || '') !== F.cat)));
+    if (orphans.length) groups.push({ p: null, list: orphans, label: F.cat ? '다른 소속 (이 구분에 배정됨)' : '' });
+  }
+  const shownCount = groups.reduce((a, g) => a + g.list.length, 0);
+  const gcols = 3 + months.length;
   const memberRow = (m, i) => {
     let cells = '', k = 0;
     while (k < months.length) {
@@ -197,7 +251,7 @@ function renderStaff() {
     const memo = [m.duty, m.note].filter(Boolean).join(' · ');
     return `<tr class="${m.active ? '' : 'inactive'}"><td class="num st-no">${i + 1}</td><th scope="row" class="st-name"><button class="st-link st-who" data-mem="${esc(m.id)}">${avatarHtml(m, 22)}<span>${esc(m.name)}${m.position_title ? ` <small>${esc(m.position_title)}</small>` : ''}${m.active ? '' : ' <small>(인원 제외)</small>'}</span></button></th><td class="st-memo" title="${esc(memo)}">${esc(memo)}</td>${cells}</tr>`;
   };
-  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${cols}" scope="rowgroup"><span class="st-gwrap">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active && employed(m, nowYm)).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>소속 없음<span class="st-gmeta">${g.list.length}명</span>`}</span></th></tr>${g.list.map(memberRow).join('')}`).join('');
+  const gridBody = groups.map(g => `<tr class="st-group"><th colspan="${gcols}" scope="rowgroup"><span class="st-gwrap">${g.p ? `<button class="st-link" data-proj="${esc(g.p.id)}"><span class="dot" style="background:${esc(g.p.color)}"></span>${esc(g.p.name)}</button><span class="st-gmeta">${esc(projPeriod(g.p))} · ${g.list.filter(m => m.active && employed(m, nowYm)).length}명</span>` : `<span class="dot" style="background:#98a2b3"></span>${esc(g.label || '소속 없음')}<span class="st-gmeta">${g.list.length}명</span>`}</span></th></tr>${g.list.map(memberRow).join('')}`).join('');
 
   const empty = !staffData.members.length && !staffData.projects.length;
   box.innerHTML = `<div class="st-wrap">
@@ -208,16 +262,35 @@ function renderStaff() {
         ${edit ? '<button class="secondary" id="stAddProject">+ 프로젝트</button><button id="stAddMember">+ 직원</button>' : ''}
         <button class="ghost" id="stMore" aria-haspopup="true">가져오기·내보내기</button>
       </div></div>
+    ${empty ? '' : `<div class="st-filter" role="search" aria-label="인력운영 필터">
+      <input type="search" id="sfQ" placeholder="직원·프로젝트·업무 검색" value="${esc(F.q)}" aria-label="검색">
+      <select id="sfProj" aria-label="프로젝트"><option value="">모든 프로젝트</option>${allProjects.filter(p => projInUse(p) || p.id === F.proj).map(p => `<option value="${esc(p.id)}" ${p.id === F.proj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+      <select id="sfCat" aria-label="구분"><option value="">모든 구분</option>${[...new Set(allProjects.map(p => p.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko')).map(c => `<option ${c === F.cat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+      <select id="sfDept" aria-label="부서"><option value="">모든 부서</option>${[...new Set(staffData.members.map(m => m.department).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko')).map(d => `<option ${d === F.dept ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
+      <label class="check sf-note"><input type="checkbox" id="sfNote" ${cols.showNote ? 'checked' : ''}> 기간 메모 열</label>
+      ${staffFiltered() ? `<span class="sf-count">직원 ${shownCount}명 · 프로젝트 ${projects.length}개</span><button class="ghost" id="sfReset">필터 지우기</button>` : ''}
+    </div>`}
     ${empty ? `<div class="st-empty"><b>아직 인력운영 데이터가 없습니다.</b><p>엑셀에서 변환한 파일을 <b>가져오기</b>로 불러오거나, 프로젝트와 직원을 직접 추가하세요.</p>${edit ? '<button id="stImport2">파일 가져오기</button>' : ''}</div>` : `
     <section class="st-sum-wrap" aria-labelledby="stSumTitle"><h3 id="stSumTitle">프로젝트별 인원 <small>달마다 실제로 일하는 곳 기준</small></h3>
-      <div class="st-scroll"><table class="st-table st-sum"><thead>${monthHead('<th colspan="4"></th>')}${monthRow('<th scope="col">프로젝트</th><th scope="col">구분</th><th scope="col">기간</th><th scope="col">소속</th>')}</thead><tbody>${sumBody}${total}</tbody></table></div></section>
+      <div class="st-scroll"><table class="st-table st-sum"><thead>${monthHead(`<th colspan="${cols.showNote ? 5 : 4}"></th>`)}${monthRow(`<th scope="col">프로젝트</th><th scope="col">구분</th><th scope="col" class="st-period rs">기간${grip('period', '기간')}</th>${cols.showNote ? `<th scope="col" class="st-pnote rs">기간 메모${grip('pnote', '기간 메모')}</th>` : ''}<th scope="col">소속</th>`)}</thead><tbody>${sumBody}${total}</tbody></table></div></section>
     <section aria-labelledby="stGridTitle"><h3 id="stGridTitle">직원별 월간 배정 <small>${hiddenProj.length ? `사용 중인 프로젝트만 표시 (미사용 ${hiddenProj.length}개 숨김) · ` : ''}${edit ? '칸을 누르면 그 달의 배정을 추가·수정합니다. 프로젝트 기간은 프로젝트 이름을 눌러 정합니다.' : '프로젝트 기간에 맞춰 표시됩니다.'}</small></h3>
       <div class="st-legend"><span><i class="lg asg"></i>확정 배정</span><span><i class="lg plan"></i>예정 배정</span><span><i class="lg home-in"></i>소속 프로젝트 기간</span><span><i class="lg home"></i>기본 소속(기간 정보 없음)</span><span><i class="lg home-out"></i>미배정(기간 밖·소속 없음)</span><span><i class="lg off"></i>입사 전·퇴사</span><span><i class="lg now"></i>이번 달</span></div>
-      <div class="st-scroll"><table class="st-table st-grid"><thead>${monthHead('<th class="st-no"></th><th class="st-name"></th><th></th>')}${monthRow('<th scope="col" class="st-no">#</th><th scope="col" class="st-name">직원</th><th scope="col">업무·비고</th>')}</thead><tbody>${gridBody}</tbody></table></div></section>`}
+      <div class="st-scroll"><table class="st-table st-grid"><thead>${monthHead('<th class="st-no"></th><th class="st-name"></th><th></th>')}${monthRow('<th scope="col" class="st-no">#</th><th scope="col" class="st-name">직원</th><th scope="col" class="st-memo rs">업무·비고' + grip('memo', '업무·비고') + '</th>')}</thead><tbody>${gridBody}</tbody></table></div></section>`}
   </div>`;
 
   bindStaffTabs(box);
   fillStaffPhotos(box);
+  ['period', 'pnote', 'memo'].forEach(k => box.style.setProperty('--w-' + k, cols[k] + 'px'));
+  bindColResize(box);
+  if ($('sfQ')) {
+    let qt = null;
+    $('sfQ').oninput = e => { clearTimeout(qt); qt = setTimeout(() => { staffFilter.q = e.target.value; const pos = e.target.selectionStart; renderStaff(); const i = $('sfQ'); if (i) { i.focus(); try { i.setSelectionRange(pos, pos); } catch (er) {} } }, 250); };
+    $('sfProj').onchange = e => { staffFilter.proj = e.target.value; renderStaff(); };
+    $('sfCat').onchange = e => { staffFilter.cat = e.target.value; renderStaff(); };
+    $('sfDept').onchange = e => { staffFilter.dept = e.target.value; renderStaff(); };
+    $('sfNote').onchange = e => { saveStaffCols({ ...staffCols(), showNote: e.target.checked }); renderStaff(); };
+    if ($('sfReset')) $('sfReset').onclick = () => { staffFilter = { q: '', proj: '', cat: '', dept: '' }; renderStaff(); };
+  }
   $('stStart').onchange = e => { if (e.target.value) { saveStaffView({ ...v, start: e.target.value }); renderStaff(); } };
   $('stLen').onchange = e => { saveStaffView({ ...v, len: +e.target.value }); renderStaff(); };
   if ($('stAddProject')) $('stAddProject').onclick = () => openProjectModal(null);
@@ -231,7 +304,8 @@ function renderStaff() {
     c.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openAssignModal(c.dataset.m, c.dataset.ym); } };
   });
   const nowCell = box.querySelector('.st-grid th.st-month.now');
-  if (nowCell) { const sc = nowCell.closest('.st-scroll'); sc.scrollLeft = Math.max(0, nowCell.offsetLeft - 360); }
+  // 이번 달이 화면 밖에 있을 때만 옆으로 넘김 (업무·비고 열이 가려지지 않게)
+  if (nowCell) { const sc = nowCell.closest('.st-scroll'); if (nowCell.offsetLeft + nowCell.offsetWidth > sc.clientWidth - 24) sc.scrollLeft = Math.max(0, nowCell.offsetLeft - 360); }
 }
 
 /* ---------- 배정 편집 ---------- */

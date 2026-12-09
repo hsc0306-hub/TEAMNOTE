@@ -1,9 +1,9 @@
 // TEAMNOTE 부가 기능: DB 업데이트 확인, 버전 기록, 댓글, 사진·파일 첨부
-const REQUIRED_DB_VERSION = 16;
+const REQUIRED_DB_VERSION = 17;
 let dbVersion = null, commentsOpen = false, commentList = [], commentCounts = {}, showResolved = false, pendingQuote = '';
 const signedCache = {};
 const curNote = () => notes.find(n => n.id === selected);
-const canEditNow = () => !(sb && workspaces.find(w => w.id === activeWs)?.role === 'viewer');
+const canEditNow = () => { const n = typeof curNote === 'function' ? curNote() : null; return n && typeof canEditNote === 'function' ? canEditNote(n) : !(sb && workspaces.find(w => w.id === activeWs)?.role === 'viewer'); };
 const fmtTime = v => new Date(v).toLocaleString('ko-KR', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 /* ---------- DB 업데이트 확인 ---------- */
@@ -245,7 +245,7 @@ async function uploadFiles(files, pos) {
   if (!n || !files.length) return false;
   if (!sb) { toast('첨부는 클라우드 모드에서 쓸 수 있습니다.'); return true; }
   if (needDb()) return true;
-  if (!canEditNow()) { toast('보기 전용 구성원은 파일을 첨부할 수 없습니다.'); return true; }
+  if (!canEditNow()) { toast('이 문서를 수정할 권한이 없어 파일을 첨부할 수 없습니다.'); return true; }
   const noteId = n.id;
   for (const f of files) {
     if (f.size > MAX_FILE) { toast(`${f.name}: 20MB 이하 파일만 올릴 수 있습니다.`); continue; }

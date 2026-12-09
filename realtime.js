@@ -37,6 +37,8 @@ function connectChannel(ws, filter) {
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'notes', filter }, p => applyRemote(p.new))
     // 삭제 이벤트는 필터를 쓸 수 없어 전체를 받되, 내 목록에 있는 문서만 처리
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'notes' }, p => removeRemote(p.old && p.old.id))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'note_shares', filter }, () => onShareChange())
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'note_shares' }, () => onShareChange())
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('INSERT', p.new))
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'note_comments', filter }, p => onCommentChange('UPDATE', p.new))
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'note_comments' }, p => onCommentChange('DELETE', p.old))
@@ -138,7 +140,7 @@ function refreshOpenNote(n) {
 }
 function editedLabel(n) {
   const who = n.updated_by && memberNames[n.updated_by];
-  return '수정 ' + date(n.updated_at) + (who ? ' · ' + who : '');
+  return (n.created_at ? '작성 ' + dayTime(n.created_at) + ' · ' : '') + '수정 ' + dayTime(n.updated_at) + (who ? ' · ' + who : '');
 }
 
 // 동시 수정 충돌 안내

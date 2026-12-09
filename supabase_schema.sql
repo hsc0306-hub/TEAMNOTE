@@ -1220,7 +1220,175 @@ revoke all on function public.teamnote_display_name(uuid) from public, anon, aut
 revoke all on function public.workspace_member_list(uuid) from public, anon;
 grant execute on function public.workspace_member_list(uuid) to authenticated;
 
+-- 20) 개인 폴더 · 사람별 공유 (v2.20)
+--     - '개인' 폴더(와 그 하위 폴더)의 문서는 항상 비공개: 작성자와 공유받은 사람만 볼 수 있음
+--     - 비공개 문서는 사람을 골라 공유하고, 사람마다 보기·편집 권한을 줄 수 있음
+create or replace function public.is_personal_folder(f text)
+returns boolean language sql immutable set search_path=public
+as $$ select coalesce(f, '') = '개인' or coalesce(f, '') like '개인/%' $$;
+
+create table if not exists public.note_shares (
+  note_id uuid not null references public.notes(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  can_edit boolean not null default false,
+  shared_by uuid default auth.uid() references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  primary key (note_id, user_id)
+);
+create index if not exists note_shares_user_idx on public.note_shares(user_id);
+create index if not exists note_shares_ws_idx on public.note_shares(workspace_id);
+
+-- 권한 확인용 함수 (표끼리 서로 권한을 확인하다 무한히 도는 것을 막기 위해 SECURITY DEFINER)
+create or replace function public.note_share_level(target_note uuid)
+returns text language sql stable security definer set search_path=public
+as $$ select case when s.can_edit then 'edit' else 'view' end from public.note_shares s
+  where s.note_id = target_note and s.user_id = auth.uid() $$;
+create or replace function public.note_owner(target_note uuid)
+returns uuid language sql stable security definer set search_path=public
+as $$ select owner_id from public.notes where id = target_note $$;
+create or replace function public.can_edit_note(target_note uuid)
+returns boolean language sql stable security definer set search_path=public
+as $$ select exists (select 1 from public.notes n where n.id = target_note
+  and public.workspace_role(n.workspace_id) in ('owner','admin','member')
+  and (n.owner_id = auth.uid() or n.is_shared or public.note_share_level(n.id) = 'edit')) $$;
+
+drop policy if exists "members_read_shared_notes" on public.notes;
+create policy "members_read_shared_notes" on public.notes for select to authenticated using (
+  public.is_workspace_member(workspace_id)
+  and (is_shared = true or owner_id = auth.uid() or public.note_share_level(id) is not null)
+);
+drop policy if exists "members_update_notes" on public.notes;
+create policy "members_update_notes" on public.notes for update to authenticated using (
+  public.workspace_role(workspace_id) in ('owner','admin','member')
+  and (owner_id = auth.uid() or is_shared = true or public.note_share_level(id) = 'edit')
+) with check (
+  public.workspace_role(workspace_id) in ('owner','admin','member')
+  and (owner_id = auth.uid() or is_shared = true or public.note_share_level(id) = 'edit')
+);
+
+-- 문서 수정 보호 규칙 (1번 규칙 + 개인 폴더 규칙)
+create or replace function public.guard_note_update()
+returns trigger language plpgsql security definer set search_path=public
+as $$ begin
+  if new.owner_id is distinct from old.owner_id then
+    raise exception '문서 작성자는 변경할 수 없습니다.';
+  end if;
+  if new.workspace_id is distinct from old.workspace_id then
+    raise exception '문서의 워크스페이스는 변경할 수 없습니다.';
+  end if;
+  if new.is_shared is distinct from old.is_shared
+     and auth.uid() is not null
+     and old.owner_id <> auth.uid()
+     and coalesce(public.workspace_role(old.workspace_id),'') not in ('owner','admin') then
+    raise exception '공유 설정은 작성자나 관리자만 바꿀 수 있습니다.';
+  end if;
+  if new.folder is distinct from old.folder and auth.uid() is not null and old.owner_id <> auth.uid() then
+    if public.is_personal_folder(new.folder) then
+      raise exception '다른 사람의 문서는 개인 폴더로 옮길 수 없습니다.';
+    end if;
+    if not old.is_shared then
+      raise exception '공유받은 문서의 폴더는 작성자만 바꿀 수 있습니다.';
+    end if;
+  end if;
+  if public.is_personal_folder(new.folder) then new.is_shared := false; end if;
+  new.updated_by := coalesce(auth.uid(), new.updated_by);
+  new.updated_at := now();  -- 저장 시각은 서버 기준 (기기마다 시계가 달라도 순서가 꼬이지 않게)
+  return new;
+end $$;
+create or replace function public.notes_personal_insert()
+returns trigger language plpgsql set search_path=public
+as $$ begin
+  if public.is_personal_folder(new.folder) then new.is_shared := false; end if;
+  return new;
+end $$;
+drop trigger if exists notes_personal_insert on public.notes;
+create trigger notes_personal_insert before insert on public.notes
+  for each row execute function public.notes_personal_insert();
+-- 이미 개인 폴더에 있는 문서는 비공개로 (작성자만 보게)
+update public.notes set is_shared = false where is_shared and public.is_personal_folder(folder);
+
+-- 공유 대상: 문서 작성자만 정하고 바꿀 수 있음. 공유받은 사람은 자기 공유를 볼 수 있고 스스로 빠질 수 있음
+alter table public.note_shares enable row level security;
+drop policy if exists "note_shares_select" on public.note_shares;
+create policy "note_shares_select" on public.note_shares for select to authenticated
+  using (user_id = auth.uid() or public.note_owner(note_id) = auth.uid());
+drop policy if exists "note_shares_insert" on public.note_shares;
+create policy "note_shares_insert" on public.note_shares for insert to authenticated
+  with check (public.note_owner(note_id) = auth.uid() and user_id <> auth.uid()
+    and workspace_id = (select n.workspace_id from public.notes n where n.id = note_id)
+    and exists (select 1 from public.workspace_members m where m.workspace_id = note_shares.workspace_id and m.user_id = note_shares.user_id));
+drop policy if exists "note_shares_update" on public.note_shares;
+create policy "note_shares_update" on public.note_shares for update to authenticated
+  using (public.note_owner(note_id) = auth.uid())
+  with check (public.note_owner(note_id) = auth.uid() and user_id <> auth.uid());
+drop policy if exists "note_shares_delete" on public.note_shares;
+create policy "note_shares_delete" on public.note_shares for delete to authenticated
+  using (public.note_owner(note_id) = auth.uid() or user_id = auth.uid());
+grant select, insert, update, delete on public.note_shares to authenticated;
+create or replace function public.note_shares_lock()
+returns trigger language plpgsql set search_path=public
+as $$ begin
+  if new.note_id <> old.note_id or new.user_id <> old.user_id or new.workspace_id <> old.workspace_id then
+    raise exception '공유 대상은 바꿀 수 없습니다. 삭제 후 다시 추가해 주세요.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists note_shares_lock on public.note_shares;
+create trigger note_shares_lock before update on public.note_shares
+  for each row execute function public.note_shares_lock();
+
+-- 첨부 파일 올리기·지우기는 문서를 수정할 수 있는 사람만
+drop policy if exists "teamnote_attach_insert" on storage.objects;
+create policy "teamnote_attach_insert" on storage.objects for insert to authenticated
+  with check (bucket_id = 'attachments'
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member')
+    and public.can_edit_note(public.try_uuid((storage.foldername(objects.name))[2]))
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(objects.name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
+drop policy if exists "teamnote_attach_delete" on storage.objects;
+create policy "teamnote_attach_delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'attachments'
+    and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member')
+    and public.can_edit_note(public.try_uuid((storage.foldername(objects.name))[2]))
+    and exists (select 1 from public.notes n where n.id = public.try_uuid((storage.foldername(objects.name))[2])
+                and n.workspace_id = public.try_uuid((storage.foldername(objects.name))[1])));
+
+-- 공유받으면 알림 (알림 설정의 '새 글' 항목을 따름)
+create or replace function public.note_shares_push()
+returns trigger language plpgsql security definer set search_path=public
+as $$ declare n record; begin
+  select id, workspace_id, owner_id, title into n from public.notes where id = new.note_id;
+  if n.id is null or not public.teamnote_pref(new.user_id, 'new_note') then return new; end if;
+  if public.teamnote_enqueue_push(new.user_id,
+       public.teamnote_display_name(n.owner_id) || '님이 문서를 공유했습니다',
+       '「' || left(coalesce(nullif(btrim(n.title), ''), '제목 없음'), 60) || '」' || case when new.can_edit then ' · 편집 가능' else ' · 보기' end,
+       '?open=note:' || n.id || '&ws=' || n.workspace_id, 'note-' || n.id) then
+    perform public.teamnote_kick_push();
+  end if;
+  return new;
+exception when others then return new;   -- 알림 실패가 공유를 막지 않게
+end $$;
+drop trigger if exists note_shares_push on public.note_shares;
+create trigger note_shares_push after insert on public.note_shares
+  for each row execute function public.note_shares_push();
+
+revoke all on function public.note_share_level(uuid) from public, anon;
+revoke all on function public.note_owner(uuid) from public, anon;
+revoke all on function public.can_edit_note(uuid) from public, anon;
+grant execute on function public.note_share_level(uuid) to authenticated;
+grant execute on function public.note_owner(uuid) to authenticated;
+grant execute on function public.can_edit_note(uuid) to authenticated;
+revoke all on function public.note_shares_push() from public, anon, authenticated;
+
+do $$ begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'note_shares') then
+    alter publication supabase_realtime add table public.note_shares;
+  end if;
+end $$;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 16 $$;
+returns int language sql immutable as $$ select 17 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;
