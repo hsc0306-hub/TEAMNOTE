@@ -1146,7 +1146,10 @@ create policy "teamnote_staff_photo_delete" on storage.objects for delete to aut
   using (bucket_id = 'attachments' and (storage.foldername(objects.name))[2] = 'staff'
     and public.workspace_role(public.try_uuid((storage.foldername(objects.name))[1])) in ('owner','admin','member'));
 
+-- 17) 프로젝트 사용여부 (v2.16): 기본값 사용, 미사용 프로젝트는 직원별 월간 배정에서 숨김
+alter table public.staff_projects add column if not exists in_use boolean not null default true;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 13 $$;
+returns int language sql immutable as $$ select 14 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

@@ -22,6 +22,12 @@
 - v2.7: Supabase가 2026-10-30부터 새 테이블을 앱(Data API)에 자동으로 열지 않아 `permission denied for table ...` 오류가 나던 문제를 테이블 권한(GRANT) 추가로 해결. 업데이트 SQL을 다시 실행하세요.
 - 업데이트가 필요하면 앱 화면 위쪽에 실행 방법이 안내됩니다.
 
+## v2.16에서 바뀐 점 — 프로젝트 사용여부
+- 프로젝트에 **사용여부**(사용·미사용)를 추가했습니다. 기존 프로젝트와 새 프로젝트는 모두 **사용**이 기본값입니다.
+- **직원별 월간 배정**에는 사용 중인 프로젝트(와 소속 없음)만 나옵니다. 미사용 프로젝트는 프로젝트별 인원 표에 '미사용'으로 남아 있어 이름을 눌러 다시 사용으로 바꿀 수 있습니다.
+- 직원의 기본 소속·배정을 새로 고를 때는 사용 중인 프로젝트만 목록에 나옵니다.
+- DB 버전 14: `supabase_update.sql`을 다시 실행해야 합니다.
+
 ## v2.15에서 바뀐 점 — Google 로그인
 - 로그인 화면에 **Google로 시작하기** 버튼을 추가했습니다 (카카오 로그인과 같은 방식, Supabase Auth의 Google 제공자 사용).
 - 설정: Google Cloud Console에서 OAuth 클라이언트(웹 애플리케이션)를 만들고, 승인된 리디렉션 URI에 `https://ngsaedckdxotsruizccd.supabase.co/auth/v1/callback`을 넣은 뒤, 클라이언트 ID·보안 비밀을 Supabase **Authentication → Providers(Sign In / Providers) → Google**에 입력하고 켭니다.
