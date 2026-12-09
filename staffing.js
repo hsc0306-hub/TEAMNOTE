@@ -190,7 +190,7 @@ function renderStaff() {
       } else {
         const label = as.map(asgName).join(' / '), plan = as.every(a => a.status === '예정'), c = asgColor(as[0]);
         const title = as.map(a => `${asgName(a)} (${ymLong(ymFromDate(a.start_month))}~${ymLong(ymFromDate(a.end_month))}, ${a.status})${a.note ? ' - ' + a.note : ''}`).join('\n');
-        cells += `<td colspan="${span}" class="st-cell asg ${plan ? 'plan' : ''} ${nowIn ? 'now-in' : ''}" style="--c:${esc(c)}" data-m="${esc(m.id)}" data-ym="${ym}" title="${esc(title)}" ${edit ? 'tabindex="0" role="button"' : ''} aria-label="${esc(m.name)} ${ymLong(ym)}부터 ${span}개월 ${esc(label)}${plan ? ' (예정)' : ''}"><span style="max-width:${span * 66 - 8}px">${esc(label)}${plan ? ' <em>예정</em>' : ''}</span></td>`;
+        cells += `<td colspan="${span}" class="st-cell asg ${plan ? 'plan' : ''} ${nowIn ? 'now-in' : ''}" style="--c:${esc(c)}" data-m="${esc(m.id)}" data-ym="${ym}" title="${esc(title)}" ${edit ? 'tabindex="0" role="button"' : ''} aria-label="${esc(m.name)} ${ymLong(ym)}부터 ${span}개월 ${esc(label)}${plan ? ' (예정)' : ''}"><span>${esc(label)}${plan ? ' <em>예정</em>' : ''}</span></td>`;
       }
       k += span;
     }
