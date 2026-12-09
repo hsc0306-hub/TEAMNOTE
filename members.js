@@ -235,3 +235,46 @@ function openRenameWorkspace() {
   $('rnSave').onclick = save;
   ['rnName', 'rnDesc'].forEach(id => $(id).onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
 }
+
+/* ---------- 내 이름 바꾸기 ---------- */
+function renderProfileBtn() {
+  const b = $('profileBtn'); if (!b || !user) return;
+  b.innerHTML = `👤 ${esc(myName())} <span style="opacity:.7">· 이름 바꾸기</span>`;
+}
+async function loadMyProfile() {
+  myDisplayName = '';
+  if (sb && user && dbVersion !== null && dbVersion >= REQUIRED_DB_VERSION) {
+    const { data } = await sb.from('user_profiles').select('display_name').eq('user_id', user.id).maybeSingle();
+    myDisplayName = data?.display_name || '';
+  }
+  renderProfileBtn();
+}
+function openMyProfile() {
+  if (needDb()) return;
+  const provider = user?.app_metadata?.provider, via = { kakao: '카카오', google: 'Google', email: '이메일' }[provider] || provider || '';
+  openModal(`<h3>내 이름</h3>
+    <p class="muted">구성원 목록·채팅·알림·접속 중 목록에 보이는 이름입니다. 모든 워크스페이스에 함께 적용됩니다.</p>
+    <div class="invite-form">
+      <label>이름<input id="myNameInput" value="${esc(myName())}" maxlength="30" autocomplete="name"></label>
+      <label>로그인 계정<input value="${esc((user?.email || '') + (via ? ' (' + via + ')' : ''))}" readonly></label>
+    </div>
+    <p class="muted" style="font-size:12px">비워 두고 저장하면 ${via && via !== '이메일' ? via + ' ' : ''}계정 이름(${esc(accountName())})으로 돌아갑니다.</p>
+    <div class="modal-actions"><button class="secondary" id="myNameCancel">취소</button><button id="myNameSave">저장</button></div>`);
+  const inp = $('myNameInput'); inp.focus(); inp.select();
+  $('myNameCancel').onclick = closeModal;
+  const save = async () => {
+    const v = inp.value.replace(/\s+/g, ' ').trim();
+    if (v.length > 30) return toast('이름은 30자까지 쓸 수 있습니다.');
+    $('myNameSave').disabled = true;
+    const { data, error } = await sb.rpc('set_my_display_name', { new_name: v });
+    if (error) { $('myNameSave').disabled = false; return toast('바꾸지 못했습니다: ' + error.message); }
+    myDisplayName = v ? data : '';
+    closeModal(); renderProfileBtn();
+    toast(`이름을 "${data}"(으)로 바꿨습니다.`);
+    try { await loadMemberNames(); } catch (e) {}
+    if (typeof trackPresence === 'function') trackPresence();
+    renderAll();
+  };
+  $('myNameSave').onclick = save;
+  inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save(); } };
+}

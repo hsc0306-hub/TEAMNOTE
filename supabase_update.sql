@@ -1,4 +1,4 @@
--- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.17 누적)
+-- TEAMNOTE 업데이트 SQL (v2.1 ~ v2.18 누적)
 -- 이미 supabase_schema.sql을 실행한 프로젝트는 새 버전이 나올 때마다 이 파일 전체를 SQL Editor에서 실행하세요.
 -- 여러 번 실행해도 안전합니다. 새 프로젝트는 supabase_schema.sql 하나만 실행하면 됩니다.
 
@@ -1099,7 +1099,57 @@ as $$ declare hide boolean; t text := p_title; b text := p_body; begin
 end $$;
 revoke all on function public.teamnote_enqueue_push(uuid, text, text, text, text) from public, anon, authenticated;
 
+-- 19) 내 이름 바꾸기 (v2.18): 카카오·Google에서 가져온 이름 대신 TEAMNOTE에서 쓸 이름
+--     (로그인할 때마다 카카오·Google이 계정 정보를 덮어쓰므로 별도 표에 보관)
+create table if not exists public.user_profiles (
+  user_id uuid primary key default auth.uid() references auth.users(id) on delete cascade,
+  display_name text not null check (char_length(display_name) between 1 and 30 and display_name = btrim(display_name)),
+  updated_at timestamptz not null default now()
+);
+alter table public.user_profiles enable row level security;
+drop policy if exists "user_profiles_own" on public.user_profiles;
+create policy "user_profiles_own" on public.user_profiles for all to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+grant select, insert, update, delete on public.user_profiles to authenticated;
+
+-- 이름 정하기: 앞뒤 공백·연속 공백 정리, 비우면 계정 이름으로 되돌림. 바뀐 이름을 돌려줌
+create or replace function public.set_my_display_name(new_name text)
+returns text language plpgsql security definer set search_path=public
+as $$ declare n text := btrim(regexp_replace(coalesce(new_name, ''), '\s+', ' ', 'g')); begin
+  if auth.uid() is null then raise exception '로그인이 필요합니다.'; end if;
+  if char_length(n) > 30 then raise exception '이름은 30자까지 쓸 수 있습니다.'; end if;
+  if n = '' then delete from public.user_profiles where user_id = auth.uid();
+  else
+    insert into public.user_profiles(user_id, display_name, updated_at) values (auth.uid(), n, now())
+      on conflict (user_id) do update set display_name = excluded.display_name, updated_at = now();
+  end if;
+  return public.teamnote_display_name(auth.uid());
+end $$;
+
+-- 이름을 쓰는 곳(구성원 목록·채팅·알림)이 바꾼 이름을 먼저 쓰도록
+create or replace function public.teamnote_display_name(target_user uuid)
+returns text language sql stable security definer set search_path=public
+as $$ select coalesce((select p.display_name from public.user_profiles p where p.user_id = target_user),
+    nullif(u.raw_user_meta_data->>'full_name',''), nullif(u.raw_user_meta_data->>'name',''),
+    nullif(u.raw_user_meta_data->>'nickname',''), nullif(split_part(u.email,'@',1),''), '구성원')
+  from auth.users u where u.id = target_user $$;
+create or replace function public.workspace_member_list(target_workspace uuid)
+returns table(user_id uuid, role text, joined_at timestamptz, email text, display_name text)
+language sql stable security definer set search_path=public
+as $$ select m.user_id, m.role, m.joined_at, u.email::text,
+    coalesce(p.display_name, nullif(u.raw_user_meta_data->>'full_name',''), nullif(u.raw_user_meta_data->>'name',''),
+             nullif(u.raw_user_meta_data->>'nickname',''), nullif(split_part(u.email,'@',1),''), '사용자')
+  from public.workspace_members m join auth.users u on u.id = m.user_id
+  left join public.user_profiles p on p.user_id = m.user_id
+  where m.workspace_id = target_workspace and public.is_workspace_member(target_workspace)
+  order by case m.role when 'owner' then 0 when 'admin' then 1 when 'member' then 2 else 3 end, m.joined_at $$;
+revoke all on function public.set_my_display_name(text) from public, anon;
+grant execute on function public.set_my_display_name(text) to authenticated;
+revoke all on function public.teamnote_display_name(uuid) from public, anon, authenticated;
+revoke all on function public.workspace_member_list(uuid) from public, anon;
+grant execute on function public.workspace_member_list(uuid) to authenticated;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 15 $$;
+returns int language sql immutable as $$ select 16 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

@@ -5,7 +5,13 @@
 let rtChannel = null, rtWs = null, rtEverSubscribed = false, presenceState = {}, memberNames = {};
 let onlineSince = new Date().toISOString(), lastLocalEdit = 0, savingNow = false, deletingId = null;
 
+let myDisplayName = '';   // TEAMNOTE에서 바꾼 내 이름 (없으면 카카오·Google 계정 이름)
+function accountName() {
+  const m = user?.user_metadata || {};
+  return m.full_name || m.name || m.nickname || (user?.email || '').split('@')[0] || '사용자';
+}
 function myName() {
+  if (myDisplayName) return myDisplayName;
   const m = user?.user_metadata || {};
   return m.full_name || m.name || m.nickname || (user?.email || '').split('@')[0] || '사용자';
 }
