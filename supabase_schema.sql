@@ -1149,7 +1149,28 @@ create policy "teamnote_staff_photo_delete" on storage.objects for delete to aut
 -- 17) 프로젝트 사용여부 (v2.16): 기본값 사용, 미사용 프로젝트는 직원별 월간 배정에서 숨김
 alter table public.staff_projects add column if not exists in_use boolean not null default true;
 
+-- 18) 알림 내용 숨기기 (v2.17): 켜면 푸시에 보낸 사람·내용 대신 "새 메시지가 있습니다." 같은 문구만 보냄
+alter table public.notification_prefs add column if not exists hide_content boolean not null default false;
+create or replace function public.teamnote_enqueue_push(target_user uuid, p_title text, p_body text, p_url text, p_tag text)
+returns boolean language plpgsql security definer set search_path=public
+as $$ declare hide boolean; t text := p_title; b text := p_body; begin
+  if not exists (select 1 from public.push_subscriptions s where s.user_id = target_user) then return false; end if;
+  select np.hide_content into hide from public.notification_prefs np where np.user_id = target_user;
+  if coalesce(hide, false) and coalesce(p_tag, '') <> 'test' then
+    t := 'TEAMNOTE';
+    b := case split_part(coalesce(p_tag, ''), '-', 1)
+           when 'chat' then '새 메시지가 있습니다.'
+           when 'note' then '새 글이 올라왔습니다.'
+           when 'comment' then '내 글에 새 댓글이 달렸습니다.'
+           else '새 알림이 있습니다.' end;
+  end if;
+  insert into public.push_outbox(user_id, title, body, url, tag)
+    values (target_user, left(t, 80), left(coalesce(b, ''), 180), p_url, left(coalesce(p_tag, ''), 60));
+  return true;
+end $$;
+revoke all on function public.teamnote_enqueue_push(uuid, text, text, text, text) from public, anon, authenticated;
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 14 $$;
+returns int language sql immutable as $$ select 15 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;

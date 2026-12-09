@@ -6,7 +6,10 @@ const NOTIF_LABEL = {
   chat_dm: '1:1 대화 메시지', chat_mention: '나를 @멘션한 메시지', chat_group: '그룹 대화 메시지',
   new_note: '새 글이 올라왔을 때', note_comment: '내 글에 댓글이 달렸을 때',
 };
-let notifPrefs = { ...NOTIF_DEFAULT }, swReg = null, pushSub = null;
+// 보낸 사람·내용 숨기기 (잠금 화면 등에서 내용이 보이지 않게)
+const HIDE_TEXT = { chat: '새 메시지가 있습니다.', note: '새 글이 올라왔습니다.', comment: '내 글에 새 댓글이 달렸습니다.' };
+const hiddenBody = tag => HIDE_TEXT[String(tag || '').split('-')[0]] || '새 알림이 있습니다.';
+let notifPrefs = { ...NOTIF_DEFAULT, hide_content: false }, swReg = null, pushSub = null;
 
 const notifSupported = () => 'Notification' in window;
 const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext;
@@ -32,10 +35,10 @@ async function syncPushSubscription() {
   await sb.rpc('save_push_subscription', { p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_user_agent: navigator.userAgent.slice(0, 200) });
 }
 async function loadNotifPrefs() {
-  notifPrefs = { ...NOTIF_DEFAULT };
+  notifPrefs = { ...NOTIF_DEFAULT, hide_content: false };
   if (!sb || !user || dbVersion === null || dbVersion < REQUIRED_DB_VERSION) return;
   const { data } = await sb.from('notification_prefs').select('*').eq('user_id', user.id).maybeSingle();
-  if (data) Object.keys(NOTIF_DEFAULT).forEach(k => { notifPrefs[k] = data[k]; });
+  if (data) [...Object.keys(NOTIF_DEFAULT), 'hide_content'].forEach(k => { if (typeof data[k] === 'boolean') notifPrefs[k] = data[k]; });
 }
 
 /* ---------- 1단계: 앱이 열려 있을 때 알림 ---------- */
@@ -43,6 +46,7 @@ async function loadNotifPrefs() {
 async function systemNotify({ title, body, tag, url }) {
   if (!notifSupported() || Notification.permission !== 'granted' || pushSub) return false;
   if (document.visibilityState === 'visible' && document.hasFocus()) return false;   // 보고 있을 땐 화면 안 알림만
+  if (notifPrefs.hide_content) { title = 'TEAMNOTE'; body = hiddenBody(tag); }
   const opts = { body, tag, renotify: !!tag, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', data: { url } };
   try {
     if (swReg) { await swReg.showNotification(title, opts); return true; }
@@ -186,6 +190,9 @@ function drawNotifSettings() {
     <h4>알림 받을 항목</h4>
     <div class="notif-prefs">${Object.keys(NOTIF_DEFAULT).map(k => `<label class="check"><input type="checkbox" data-pref="${k}" ${notifPrefs[k] ? 'checked' : ''} ${sb ? '' : 'disabled'}> ${NOTIF_LABEL[k]}</label>`).join('')}</div>
     <p class="muted">전체 대화방은 나를 멘션한 메시지만 알려 드려요. 설정은 내 계정의 모든 기기에 적용됩니다.</p>
+    <h4>알림 내용</h4>
+    <div class="notif-prefs"><label class="check"><input type="checkbox" data-pref="hide_content" ${notifPrefs.hide_content ? 'checked' : ''} ${sb ? '' : 'disabled'}> 보낸 사람과 내용 숨기기</label></div>
+    <p class="muted" id="nHidePreview">${notifPrefs.hide_content ? '알림에는 <b>TEAMNOTE · 새 메시지가 있습니다.</b>처럼만 표시되고, 누르면 해당 대화·문서가 열립니다.' : '끄면 <b>보낸 사람: 메시지 내용</b>이 알림에 함께 보입니다. 잠금 화면에서 내용이 보이지 않게 하려면 켜 주세요.'}</p>
     <div class="modal-actions"><button class="secondary" id="nClose">닫기</button></div>`;
   $('nClose').onclick = closeModal;
   if ($('nAllow')) $('nAllow').onclick = async () => { await Notification.requestPermission(); drawNotifSettings(); };
@@ -194,7 +201,8 @@ function drawNotifSettings() {
   if ($('nTest')) $('nTest').onclick = sendTestPush;
   box.querySelectorAll('[data-pref]').forEach(c => c.onchange = async () => {
     notifPrefs[c.dataset.pref] = c.checked;
-    const { error } = await sb.from('notification_prefs').upsert({ user_id: user.id, ...Object.fromEntries(Object.keys(NOTIF_DEFAULT).map(k => [k, notifPrefs[k]])), updated_at: new Date().toISOString() });
+    const { error } = await sb.from('notification_prefs').upsert({ user_id: user.id, ...Object.fromEntries([...Object.keys(NOTIF_DEFAULT), 'hide_content'].map(k => [k, notifPrefs[k]])), updated_at: new Date().toISOString() });
     if (error) { toast('저장하지 못했습니다: ' + error.message); c.checked = !c.checked; notifPrefs[c.dataset.pref] = c.checked; }
+    else if (c.dataset.pref === 'hide_content') drawNotifSettings();
   });
 }
