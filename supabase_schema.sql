@@ -1388,7 +1388,22 @@ do $$ begin
   end if;
 end $$;
 
+-- 21) 투입 비율 · 문서 삭제 권한 (v2.21)
+--     - 배정마다 투입 비율(1~100%). 비워 두면 1명(100%)으로 셈
+alter table public.staff_assignments add column if not exists ratio smallint;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'staff_assignments_ratio_check') then
+    alter table public.staff_assignments add constraint staff_assignments_ratio_check check (ratio is null or ratio between 1 and 100);
+  end if;
+end $$;
+--     - 관리자는 '공유된' 문서만 지울 수 있음. 다른 사람의 비공개·개인 폴더 문서는 작성자만 삭제
+drop policy if exists "members_delete_own_notes" on public.notes;
+create policy "members_delete_own_notes" on public.notes for delete to authenticated using (
+  owner_id = auth.uid()
+  or (is_shared = true and public.workspace_role(workspace_id) in ('owner','admin'))
+);
+
 -- 화면이 DB 업데이트 여부를 확인하는 번호 (앱의 REQUIRED_DB_VERSION과 맞아야 함)
 create or replace function public.teamnote_schema_version()
-returns int language sql immutable as $$ select 17 $$;
+returns int language sql immutable as $$ select 18 $$;
 grant execute on function public.teamnote_schema_version() to anon, authenticated;
